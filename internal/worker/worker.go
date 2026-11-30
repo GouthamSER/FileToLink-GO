@@ -57,25 +57,19 @@ type Worker struct {
 
 	cacheMu sync.Mutex
 	cache   map[int]*media.FileInfo
-
-	mediaMu  sync.Mutex
-	mediaAPI map[int]*tg.Client
-	runCtx   context.Context
 }
 
 // New creates a Worker. Call Init once the client is authorized.
 func New(id int, c *telegram.Client, t Tuning) *Worker {
 	return &Worker{
 		ID: id, Client: c, API: tg.NewClient(c), tune: t,
-		sem:      make(chan struct{}, t.ClientFetchs),
-		cache:    map[int]*media.FileInfo{},
-		mediaAPI: map[int]*tg.Client{},
+		sem:   make(chan struct{}, t.ClientFetchs),
+		cache: map[int]*media.FileInfo{},
 	}
 }
 
 // Init resolves the log channel (access hash is per account) and the home DC.
 func (w *Worker) Init(ctx context.Context, logChannelID int64) error {
-	w.runCtx = ctx
 	w.HomeDC = w.Client.Config().ThisDC
 	slog.Info("worker ready", "id", w.ID, "home_dc", w.HomeDC)
 	ch, err := ResolveChannel(ctx, w.API, logChannelID)
@@ -201,29 +195,11 @@ func (w *Worker) fetchInfo(ctx context.Context, msgID int) (*media.FileInfo, err
 	return nil, ErrNotFound
 }
 
-// api returns an invoker that is valid for the file's DC.
-func (w *Worker) api(ctx context.Context, dc int) (*tg.Client, error) {
-	if dc == 0 || dc == w.HomeDC {
-		return w.API, nil
-	}
-	w.mediaMu.Lock()
-	defer w.mediaMu.Unlock()
-	if c, ok := w.mediaAPI[dc]; ok {
-		return c, nil
-	}
-	rc := w.runCtx
-	if rc == nil {
-		rc = ctx
-	}
-	inv, err := w.Client.MediaOnly(rc, dc, 4)
-	if err != nil {
-		return nil, fmt.Errorf("connect DC %d: %w", dc, err)
-	}
-	slog.Info("media pool created", "worker", w.ID, "dc", dc)
-	c := tg.NewClient(inv)
-	w.mediaAPI[dc] = c
-	return c, nil
-}
+// api returns the invoker for upload.getFile. Files on another DC answer FILE_MIGRATE_x;
+// gotd's client catches that itself, opens (and caches) an authorised connection to the
+// target DC and re-sends the request. Using the plain client is the well-trodden path -
+// an explicit client.MediaOnly() pool hung forever when dialing media-only DC addresses.
+func (w *Worker) api(_ context.Context, _ int) (*tg.Client, error) { return w.API, nil }
 
 type chunk struct {
 	data []byte
@@ -358,13 +334,6 @@ func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setI
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			continue
-		}
-		if rpc, ok := tgerr.As(err); ok && rpc.IsType("FILE_MIGRATE") {
-			// Wrong DC guess: force a MediaOnly session on the requested one.
-			fi2 := *fi
-			fi2.DCID = rpc.Argument
-			setInfo(&fi2)
 			continue
 		}
 		if tgerr.Is(err, "LOCATION_INVALID", "OFFSET_INVALID", "FILE_ID_INVALID") {

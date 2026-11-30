@@ -66,15 +66,29 @@ type Config struct {
 
 var idPattern = regexp.MustCompile(`^\d+$`)
 
+// env reads a variable and tolerates `docker --env-file` quirks: that format keeps
+// inline "# comments" and surrounding quotes as part of the value.
+func env(k string) string {
+	v := os.Getenv(k)
+	if i := strings.Index(v, " #"); i >= 0 {
+		v = v[:i]
+	}
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		v = v[1 : len(v)-1]
+	}
+	return v
+}
+
 func getenv(k, def string) string {
-	if v, ok := os.LookupEnv(k); ok && v != "" {
+	if v := env(k); v != "" {
 		return v
 	}
 	return def
 }
 
 func getBool(k string, def bool) bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+	v := strings.ToLower(env(k))
 	if v == "" {
 		return def
 	}
@@ -82,7 +96,7 @@ func getBool(k string, def bool) bool {
 }
 
 func getInt(k string, def int) int {
-	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(k)))
+	v, err := strconv.Atoi(env(k))
 	if err != nil || v < 1 {
 		return def
 	}
@@ -95,16 +109,16 @@ func Load() (*Config, error) {
 
 	c := &Config{
 		Session:      getenv("SESSION", "FileToLink"),
-		APIHash:      os.Getenv("API_HASH"),
-		BotToken:     os.Getenv("BOT_TOKEN"),
+		APIHash:      env("API_HASH"),
+		BotToken:     env("BOT_TOKEN"),
 		Port:         getInt("PORT", 8080),
 		AutoRestart:  getBool("AUTO_RESTART", true),
-		DatabaseURI:  os.Getenv("DATABASE_URI"),
+		DatabaseURI:  env("DATABASE_URI"),
 		DatabaseName: getenv("DATABASE_NAME", "FileToLink"),
 		ISGD:         getBool("ISGD", false),
 		Shortlink:    getBool("SHORTLINK", false),
-		ShortlinkURL: os.Getenv("SHORTLINK_URL"),
-		ShortlinkAPI: os.Getenv("SHORTLINK_API"),
+		ShortlinkURL: env("SHORTLINK_URL"),
+		ShortlinkAPI: env("SHORTLINK_API"),
 		MoviSrc:      getenv("MOVI_SRC", "https://cdn.jsdelivr.net/npm/movi-player@0.4.1/dist/element.js"),
 		PingInterval: time.Duration(getInt("PING_INTERVAL", 1200)) * time.Second,
 
@@ -115,13 +129,13 @@ func Load() (*Config, error) {
 		MaxStreamsPerIP:   getInt("MAX_STREAMS_PER_IP", 16),
 	}
 	// MOVI_SRI: unset -> pinned default; set to "" -> integrity check disabled.
-	if v, ok := os.LookupEnv("MOVI_SRI"); ok {
-		c.MoviSRI = v
+	if _, ok := os.LookupEnv("MOVI_SRI"); ok {
+		c.MoviSRI = env("MOVI_SRI")
 	} else {
 		c.MoviSRI = "sha384-MiadXwbnxmwu8zgutuLZHSnaqFF26QjXlnmi3y5MvCedBkHThmEs5+F+ZeRx9m+y"
 	}
 
-	c.APIID, _ = strconv.Atoi(os.Getenv("API_ID"))
+	c.APIID, _ = strconv.Atoi(env("API_ID"))
 	if c.APIID == 0 || c.APIHash == "" || c.BotToken == "" {
 		return nil, fmt.Errorf("missing required env vars: API_ID, API_HASH, BOT_TOKEN must all be set")
 	}
@@ -129,7 +143,7 @@ func Load() (*Config, error) {
 	_, c.OnHeroku = os.LookupEnv("DYNO")
 
 	// Auto-fix URL: strip any sub-path, force exactly one trailing slash.
-	if u := strings.TrimSpace(os.Getenv("URL")); u != "" {
+	if u := strings.TrimSpace(env("URL")); u != "" {
 		if !strings.Contains(u, "://") {
 			u = "https://" + u
 		}
@@ -138,13 +152,13 @@ func Load() (*Config, error) {
 		}
 	}
 
-	c.LogChannel, _ = strconv.ParseInt(strings.TrimSpace(os.Getenv("LOG_CHANNEL")), 10, 64)
+	c.LogChannel, _ = strconv.ParseInt(strings.TrimSpace(env("LOG_CHANNEL")), 10, 64)
 	if c.LogChannel == 0 {
 		return nil, fmt.Errorf("missing required env var: LOG_CHANNEL must be set")
 	}
 	c.FsubChannel, _ = strconv.ParseInt(strings.TrimSpace(getenv("FSUB_CHANNEL", "0")), 10, 64)
 
-	for _, a := range strings.Fields(os.Getenv("ADMINS")) {
+	for _, a := range strings.Fields(env("ADMINS")) {
 		if idPattern.MatchString(a) {
 			id, _ := strconv.ParseInt(a, 10, 64)
 			c.Admins = append(c.Admins, Admin{ID: id})
@@ -163,7 +177,7 @@ func Load() (*Config, error) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if t := strings.TrimSpace(os.Getenv(k)); t != "" {
+		if t := strings.TrimSpace(env(k)); t != "" {
 			c.MultiTokens = append(c.MultiTokens, t)
 		}
 	}

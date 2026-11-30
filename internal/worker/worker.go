@@ -24,8 +24,8 @@ const ChunkSize = 1024 * 1024
 
 const (
 	cacheTTL     = 30 * time.Minute
-	fetchTimeout = 60 * time.Second
-	fetchRetries = 4
+	fetchTimeout = 20 * time.Second
+	fetchRetries = 3
 )
 
 // Errors surfaced to the HTTP layer.
@@ -77,6 +77,7 @@ func New(id int, c *telegram.Client, t Tuning) *Worker {
 func (w *Worker) Init(ctx context.Context, logChannelID int64) error {
 	w.runCtx = ctx
 	w.HomeDC = w.Client.Config().ThisDC
+	slog.Info("worker ready", "id", w.ID, "home_dc", w.HomeDC)
 	ch, err := ResolveChannel(ctx, w.API, logChannelID)
 	if err != nil {
 		return fmt.Errorf("resolve log channel: %w", err)
@@ -170,6 +171,8 @@ func (w *Worker) fetchInfo(ctx context.Context, msgID int) (*media.FileInfo, err
 	if ch == nil {
 		return nil, errors.New("worker not initialised")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	res, err := w.API.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 		Channel: ch,
 		ID:      []tg.InputMessageClass{&tg.InputMessageID{ID: msgID}},
@@ -216,6 +219,7 @@ func (w *Worker) api(ctx context.Context, dc int) (*tg.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect DC %d: %w", dc, err)
 	}
+	slog.Info("media pool created", "worker", w.ID, "dc", dc)
 	c := tg.NewClient(inv)
 	w.mediaAPI[dc] = c
 	return c, nil
@@ -228,7 +232,12 @@ type chunk struct {
 
 // Stream writes bytes [from, until] (inclusive) of the file to dst. Chunks are fetched
 // in parallel but delivered strictly in order. The caller owns load accounting.
-func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int64, dst io.Writer, flush func()) error {
+//
+// begin (optional) runs once, right before the first byte is written, i.e. after the
+// first chunk was fetched OK. The HTTP layer sends headers there, so fetch failures
+// still become a proper error response instead of a hung tab.
+func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int64, dst io.Writer, flush func(), begin func() error) error {
+	began := false
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -300,6 +309,14 @@ func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int
 		if len(data) == 0 {
 			return io.ErrUnexpectedEOF
 		}
+		if !began {
+			began = true
+			if begin != nil {
+				if err := begin(); err != nil {
+					return err
+				}
+			}
+		}
 		if _, err := dst.Write(data); err != nil {
 			return err
 		}
@@ -314,10 +331,16 @@ func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setI
 	var lastErr error
 	for attempt := 0; attempt < fetchRetries; attempt++ {
 		fi := getInfo()
+		t0 := time.Now()
 		data, err := w.fetchOnce(ctx, fi, offset)
 		if err == nil {
+			if offset == 0 {
+				slog.Info("first chunk ok", "worker", w.ID, "msg", fi.MsgID, "dc", fi.DCID, "ms", time.Since(t0).Milliseconds())
+			}
 			return data, nil
 		}
+		slog.Warn("chunk fetch failed", "worker", w.ID, "msg", fi.MsgID, "dc", fi.DCID, "home_dc", w.HomeDC,
+			"offset", offset, "attempt", attempt+1, "ms", time.Since(t0).Milliseconds(), "err", err)
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

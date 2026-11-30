@@ -359,25 +359,44 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 		status = http.StatusPartialContent
 		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, until, fi.Size))
 	}
-	w.WriteHeader(status)
 	if isHead {
+		w.WriteHeader(status)
 		return
 	}
 
+	slog.Info("stream start", "worker", wk.ID, "msg", id, "dc", fi.DCID, "size", fi.Size, "from", from, "to", until, "ip", ip)
 	flusher, _ := w.(http.Flusher)
 	flush := func() {
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
-	if err := wk.Stream(r.Context(), fi, from, until, w, flush); err != nil &&
-		!errors.Is(err, context.Canceled) && r.Context().Err() == nil {
-		// Headers are already out: log and drop the socket so the player re-requests.
+	started := false
+	begin := func() error {
+		started = true
+		w.WriteHeader(status)
+		flush() // headers hit the wire now => browser starts the download immediately
+		return nil
+	}
+	err = wk.Stream(r.Context(), fi, from, until, w, flush, begin)
+	switch {
+	case err == nil:
+	case errors.Is(err, context.Canceled) || r.Context().Err() != nil:
+		slog.Info("stream cancelled by client", "msg", id)
+	case !started:
+		// Nothing sent yet: reply with a real error instead of a hung tab.
+		slog.Error("stream failed before first byte", "msg", id, "err", err)
+		for _, k := range []string{"Content-Length", "Content-Disposition", "Content-Range", "Content-Type"} {
+			h.Del(k)
+		}
+		http.Error(w, "Telegram fetch failed: "+err.Error(), http.StatusBadGateway)
+		if s.OnFatalError != nil {
+			go s.OnFatalError(err, "stream")
+		}
+	default:
 		slog.Warn("stream aborted mid-way", "worker", wk.ID, "err", err)
-		if rc := http.NewResponseController(w); rc != nil {
-			if conn, _, herr := rc.Hijack(); herr == nil {
-				_ = conn.Close()
-			}
+		if conn, _, herr := http.NewResponseController(w).Hijack(); herr == nil {
+			_ = conn.Close()
 		}
 	}
 }

@@ -285,6 +285,32 @@ The bot creates the links automatically. The `hash` query parameter is validated
 
 For additional diagnosis, inspect the application logs. The `/log` command is available to authorized admins and sends the error log when one exists.
 
+## 👨‍💻 Developer
+
+<div align="center">
+
+**Goutham Josh**  
+GitHub: [@GouthamSER](https://github.com/GouthamSER)  
+Project: [FileToLink-GO](https://github.com/GouthamSER/FileToLink-GO)
+
+</div>
+
+FileToLink-GO is maintained under the **GouthamSER** GitHub account. For bug reports, feature requests, or contributions, please use the project's GitHub repository.
+
+## 🙌 Credits & Acknowledgements
+
+Special thanks to the maintainers and contributors of the open-source projects and services used by FileToLink-GO:
+
+- [gotd/td](https://github.com/gotd/td) — Telegram MTProto client library for Go.
+- [MongoDB Go Driver](https://github.com/mongodb/mongo-go-driver) — MongoDB database connectivity.
+- [godotenv](https://github.com/joho/godotenv) — loading environment variables from `.env` files.
+- [gopsutil](https://github.com/shirou/gopsutil) — system and process statistics.
+- [Zap](https://github.com/uber-go/zap) — structured logging library.
+- [Telegram](https://telegram.org/) — bot platform and media storage backend.
+- [Go](https://go.dev/) and [Docker](https://www.docker.com/) — application runtime and container tooling.
+
+All third-party projects remain the property of their respective authors and are subject to their own licenses. Refer to their repositories and license files for details.
+
 ## 📜 License
 
 See [LICENSE](LICENSE) for license details.
@@ -293,6 +319,7 @@ See [LICENSE](LICENSE) for license details.
 
 <div align="center">
 
-**Built with Go · gotd/td · Telegram · MongoDB**
+**Developed by [Goutham Josh (@GouthamSER)](https://github.com/GouthamSER)**  
+Built with Go · gotd/td · Telegram · MongoDB
 
 </div>

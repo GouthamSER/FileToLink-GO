@@ -1,0 +1,7 @@
+.git
+.env
+.env.*
+sessions
+*.log
+*.LOG
+README.md

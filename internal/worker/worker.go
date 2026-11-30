@@ -25,7 +25,7 @@ const ChunkSize = 1024 * 1024
 const (
 	cacheTTL     = 30 * time.Minute
 	fetchTimeout = 20 * time.Second
-	fetchRetries = 3
+	fetchRetries = 8
 )
 
 // Errors surfaced to the HTTP layer.
@@ -337,6 +337,8 @@ func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int
 func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
 	var lastErr error
 	floods := 0
+	refreshed := false
+	delay := time.Second
 	for attempt := 0; attempt < fetchRetries; {
 		fi := getInfo()
 		t0 := time.Now()
@@ -363,7 +365,8 @@ func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setI
 		slog.Warn("chunk fetch failed", "worker", w.ID, "msg", fi.MsgID, "dc", fi.DCID, "home_dc", w.HomeDC,
 			"offset", offset, "attempt", attempt+1, "ms", time.Since(t0).Milliseconds(), "err", err)
 		attempt++
-		if tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID") {
+		if !refreshed && tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID") {
+			refreshed = true
 			if n, rerr := w.refresh(ctx, fi.MsgID); rerr == nil {
 				setInfo(n)
 				continue
@@ -373,15 +376,46 @@ func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setI
 			return nil, err
 		}
 		select { // transient: back off and retry
-		case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+		case <-time.After(delay):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+		delay = min(delay*2, 10*time.Second)
 	}
 	return nil, lastErr
 }
 
+// fetchOnce returns ONE complete chunk. Telegram may answer a getFile with fewer bytes
+// than asked; passing that on would silently truncate/corrupt the download, so we top up
+// until the chunk is full (same guard as the Python version). Only at EOF is it short.
 func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64) ([]byte, error) {
+	expected := ChunkSize
+	if fi.Size > 0 {
+		if rem := fi.Size - offset; rem < int64(expected) {
+			expected = int(rem)
+		}
+	}
+	if expected <= 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	buf := make([]byte, 0, expected)
+	for len(buf) < expected {
+		pos := offset + int64(len(buf))
+		// keep every request inside one 1 MiB-aligned block (Telegram requirement)
+		limit := ChunkSize - int(pos%ChunkSize)
+		part, err := w.getPart(ctx, fi, pos, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(part) == 0 {
+			return nil, fmt.Errorf("empty getFile reply at offset %d (have %d/%d)", pos, len(buf), expected)
+		}
+		buf = append(buf, part...)
+	}
+	return buf[:expected], nil
+}
+
+func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, limit int) ([]byte, error) {
 	if err := w.waitGate(ctx); err != nil {
 		return nil, err
 	}
@@ -400,7 +434,7 @@ func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64
 	res, err := api.UploadGetFile(rctx, &tg.UploadGetFileRequest{
 		Location: fi.Loc,
 		Offset:   offset,
-		Limit:    ChunkSize,
+		Limit:    limit,
 	})
 	if err != nil {
 		return nil, err

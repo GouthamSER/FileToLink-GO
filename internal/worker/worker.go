@@ -49,7 +49,10 @@ type Worker struct {
 
 	tune Tuning
 	load atomic.Int64
-	sem  chan struct{}
+
+	gateMu    sync.Mutex // worker-wide FLOOD_WAIT gate
+	gateUntil time.Time
+	sem       chan struct{}
 
 	chanMu    sync.RWMutex
 	logCh     *tg.InputChannel
@@ -201,6 +204,34 @@ func (w *Worker) fetchInfo(ctx context.Context, msgID int) (*media.FileInfo, err
 // an explicit client.MediaOnly() pool hung forever when dialing media-only DC addresses.
 func (w *Worker) api(_ context.Context, _ int) (*tg.Client, error) { return w.API, nil }
 
+// waitGate blocks while a FLOOD_WAIT is active for this bot token.
+func (w *Worker) waitGate(ctx context.Context) error {
+	for {
+		w.gateMu.Lock()
+		d := time.Until(w.gateUntil)
+		w.gateMu.Unlock()
+		if d <= 0 {
+			return nil
+		}
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// setGate pauses EVERY fetch on this worker. Telegram's flood limit is per bot token, so
+// letting each in-flight request retry on its own only piles more requests onto the limit.
+func (w *Worker) setGate(d time.Duration) {
+	until := time.Now().Add(d)
+	w.gateMu.Lock()
+	if until.After(w.gateUntil) {
+		w.gateUntil = until
+	}
+	w.gateMu.Unlock()
+}
+
 type chunk struct {
 	data []byte
 	err  error
@@ -305,7 +336,8 @@ func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int
 
 func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt < fetchRetries; attempt++ {
+	floods := 0
+	for attempt := 0; attempt < fetchRetries; {
 		fi := getInfo()
 		t0 := time.Now()
 		data, err := w.fetchOnce(ctx, fi, offset)
@@ -315,32 +347,33 @@ func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setI
 			}
 			return data, nil
 		}
-		slog.Warn("chunk fetch failed", "worker", w.ID, "msg", fi.MsgID, "dc", fi.DCID, "home_dc", w.HomeDC,
-			"offset", offset, "attempt", attempt+1, "ms", time.Since(t0).Milliseconds(), "err", err)
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// FLOOD_WAIT is rate limiting, not a failure: pause the whole worker, retry for free.
+		if d, ok := tgerr.AsFloodWait(err); ok {
+			if floods++; floods > 60 {
+				return nil, err
+			}
+			slog.Debug("flood wait", "worker", w.ID, "wait", d)
+			w.setGate(d + 200*time.Millisecond)
+			continue
+		}
+		slog.Warn("chunk fetch failed", "worker", w.ID, "msg", fi.MsgID, "dc", fi.DCID, "home_dc", w.HomeDC,
+			"offset", offset, "attempt", attempt+1, "ms", time.Since(t0).Milliseconds(), "err", err)
+		attempt++
 		if tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID") {
 			if n, rerr := w.refresh(ctx, fi.MsgID); rerr == nil {
 				setInfo(n)
 				continue
 			}
 		}
-		if d, ok := tgerr.AsFloodWait(err); ok {
-			slog.Warn("flood wait", "worker", w.ID, "wait", d)
-			select {
-			case <-time.After(d + time.Second):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			continue
-		}
 		if tgerr.Is(err, "LOCATION_INVALID", "OFFSET_INVALID", "FILE_ID_INVALID") {
 			return nil, err
 		}
 		select { // transient: back off and retry
-		case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
+		case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -349,6 +382,9 @@ func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setI
 }
 
 func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64) ([]byte, error) {
+	if err := w.waitGate(ctx); err != nil {
+		return nil, err
+	}
 	select {
 	case w.sem <- struct{}{}:
 		defer func() { <-w.sem }()

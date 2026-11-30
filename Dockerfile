@@ -1,9 +1,10 @@
 # ---- build ----
-FROM golang:1.24-alpine AS build
+FROM golang:1.25-alpine AS build
+ENV GOTOOLCHAIN=auto GOFLAGS=-mod=mod CGO_ENABLED=0
 WORKDIR /src
-COPY go.mod go.sum* ./
 COPY . .
-RUN go mod tidy && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/filetolink .
+# -mod=mod resolves + records deps while building (no separate `go mod tidy` step)
+RUN go build -trimpath -ldflags="-s -w" -o /out/filetolink .
 
 # ---- run ----
 FROM alpine:3.20

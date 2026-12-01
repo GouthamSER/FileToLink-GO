@@ -20,24 +20,24 @@
 
   <style>
     :root {
-      --bg: #07070b;
-      --bg-surface: #0e0e16;
-      --bg-elevated: #151522;
-      --bg-card: rgba(18, 18, 28, 0.78);
+      --bg: #0a0a0a;
+      --bg-surface: #111111;
+      --bg-elevated: #171717;
+      --bg-card: rgba(17,17,17, 0.78);
       --border-subtle: rgba(255, 255, 255, 0.08);
-      --border-glow: rgba(16, 185, 129, 0.35);
+      --border-glow: rgba(59,130,246, 0.35);
       
-      --accent-emerald: #10b981;
-      --accent-emerald-glow: rgba(16, 185, 129, 0.35);
-      --accent-purple: #8b5cf6;
-      --accent-purple-glow: rgba(139, 92, 246, 0.35);
-      --accent-cyan: #06b6d4;
-      --accent-cyan-glow: rgba(6, 182, 212, 0.35);
+      --accent-emerald: #3b82f6;
+      --accent-emerald-glow: rgba(59,130,246, 0.35);
+      --accent-purple: #3b82f6;
+      --accent-purple-glow: rgba(59,130,246, 0.35);
+      --accent-cyan: #3b82f6;
+      --accent-cyan-glow: rgba(59,130,246, 0.35);
       --accent-rose: #f43f5e;
       
-      --text-main: #f8fafc;
-      --text-muted: #94a3b8;
-      --text-dim: #64748b;
+      --text-main: #fafafa;
+      --text-muted: #a1a1aa;
+      --text-dim: #71717a;
       
       --radius-sm: 8px;
       --radius-md: 14px;
@@ -81,7 +81,7 @@
       z-index: 100;
       backdrop-filter: blur(20px);
       -webkit-backdrop-filter: blur(20px);
-      background: rgba(7, 7, 11, 0.85);
+      background: rgba(10,10,10, 0.85);
       border-bottom: 1px solid var(--border-subtle);
       padding: 14px 24px;
       display: flex;
@@ -109,10 +109,10 @@
       justify-content: center;
       box-shadow: 0 0 16px var(--accent-emerald-glow);
       font-size: 0.85rem;
-      color: #07070b;
+      color: #fff;
     }
     .brand span {
-      background: linear-gradient(90deg, #fff 0%, #cbd5e1 100%);
+      background: linear-gradient(90deg, #fff 0%, #d4d4d8 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
@@ -142,16 +142,16 @@
       transform: translateY(-1px);
     }
     .btn-pill.primary {
-      background: linear-gradient(135deg, var(--accent-emerald), #059669);
-      color: #07070b;
+      background: linear-gradient(135deg, var(--accent-emerald), #2563eb);
+      color: #fff;
       font-weight: 700;
       border: none;
       box-shadow: 0 4px 14px var(--accent-emerald-glow);
     }
     .btn-pill.primary:hover {
-      box-shadow: 0 6px 20px rgba(16, 185, 129, 0.5);
+      box-shadow: 0 6px 20px rgba(59,130,246, 0.5);
       transform: translateY(-2px);
-      color: #000;
+      color: #fff;
     }
 
     /* Main Container */
@@ -202,8 +202,8 @@
       width: 84px;
       height: 84px;
       border-radius: 22px;
-      background: linear-gradient(135deg, rgba(16, 185, 129, 0.15), rgba(6, 182, 212, 0.1));
-      border: 1px solid rgba(16, 185, 129, 0.3);
+      background: linear-gradient(135deg, rgba(59,130,246, 0.15), rgba(59,130,246, 0.1));
+      border: 1px solid rgba(59,130,246, 0.3);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -283,19 +283,19 @@
       gap: 6px;
     }
     .spec-badge.fast {
-      background: rgba(16, 185, 129, 0.08);
+      background: rgba(59,130,246, 0.08);
       color: var(--accent-emerald);
-      border-color: rgba(16, 185, 129, 0.3);
+      border-color: rgba(59,130,246, 0.3);
     }
     .spec-badge.secure {
-      background: rgba(139, 92, 246, 0.08);
+      background: rgba(59,130,246, 0.08);
       color: var(--accent-purple);
-      border-color: rgba(139, 92, 246, 0.3);
+      border-color: rgba(59,130,246, 0.3);
     }
     .spec-badge.resume {
-      background: rgba(6, 182, 212, 0.08);
+      background: rgba(59,130,246, 0.08);
       color: var(--accent-cyan);
-      border-color: rgba(6, 182, 212, 0.3);
+      border-color: rgba(59,130,246, 0.3);
     }
 
     /* Main Download CTA */
@@ -303,8 +303,8 @@
       width: 100%;
       padding: 18px 24px;
       border-radius: var(--radius-md);
-      background: linear-gradient(135deg, var(--accent-emerald), #059669);
-      color: #07070b;
+      background: linear-gradient(135deg, var(--accent-emerald), #2563eb);
+      color: #fff;
       font-weight: 800;
       font-size: 1.05rem;
       letter-spacing: -0.01em;
@@ -323,7 +323,7 @@
     }
     .cta-download:hover {
       transform: translateY(-2px);
-      box-shadow: 0 14px 36px rgba(16, 185, 129, 0.5);
+      box-shadow: 0 14px 36px rgba(59,130,246, 0.5);
     }
     .cta-download:active {
       transform: translateY(0);
@@ -334,7 +334,7 @@
       width: 100%;
       padding: 15px 24px;
       border-radius: var(--radius-md);
-      background: linear-gradient(135deg, var(--accent-purple), #7c3aed);
+      background: linear-gradient(135deg, var(--accent-purple), #2563eb);
       color: #fff;
       font-weight: 700;
       font-size: 0.96rem;
@@ -351,7 +351,7 @@
     }
     .cta-stream:hover {
       transform: translateY(-2px);
-      box-shadow: 0 10px 28px rgba(139, 92, 246, 0.5);
+      box-shadow: 0 10px 28px rgba(59,130,246, 0.5);
     }
 
     /* Secondary Action Row */
@@ -415,8 +415,8 @@
     /* Speed Tip Banner */
     .speed-tip-box {
       margin-top: 24px;
-      background: rgba(6, 182, 212, 0.08);
-      border: 1px solid rgba(6, 182, 212, 0.25);
+      background: rgba(59,130,246, 0.08);
+      border: 1px solid rgba(59,130,246, 0.25);
       border-radius: var(--radius-md);
       padding: 14px 18px;
       display: flex;
@@ -567,7 +567,23 @@
       .file-title { font-size: 1.15rem; }
       .btn-row { grid-template-columns: 1fr; }
     }
-  </style>
+  
+    /* ===== Pure dark + single accent (change --ac to re-theme) ===== */
+    :root {
+      --ac: #3b82f6;
+      --ac-glow: rgba(59,130,246,.22);
+      --bg: #0a0a0a; --bg-surface: #111111; --bg-elevated: #171717; --bg-card: #111111;
+      --border-subtle: rgba(255,255,255,.09); --border-glow: var(--ac-glow);
+      --accent-emerald: var(--ac); --accent-emerald-glow: var(--ac-glow);
+      --accent-purple: var(--ac);  --accent-purple-glow: var(--ac-glow);
+      --accent-cyan: var(--ac);    --accent-cyan-glow: var(--ac-glow);
+      --text-main: #fafafa; --text-muted: #a1a1aa; --text-dim: #71717a;
+    }
+    body { background: #0a0a0a !important; }
+    .ambient-glow { display: none !important; }
+    * { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+    header { background: #0a0a0a !important; }
+</style>
 </head>
 <body>
   <!-- Ambient background glow -->

@@ -122,9 +122,9 @@ func Load() (*Config, error) {
 		MoviSrc:      getenv("MOVI_SRC", "https://cdn.jsdelivr.net/npm/movi-player@0.4.1/dist/element.js"),
 		PingInterval: time.Duration(getInt("PING_INTERVAL", 1200)) * time.Second,
 
-		StreamConcurrency: getInt("STREAM_CONCURRENCY", 3),
-		StreamPrefetch:    getInt("STREAM_PREFETCH", 2),
-		ClientMaxFetches:  getInt("CLIENT_MAX_FETCHES", 8),
+		StreamConcurrency: getInt("STREAM_CONCURRENCY", 6),
+		StreamPrefetch:    getInt("STREAM_PREFETCH", 4),
+		ClientMaxFetches:  getInt("CLIENT_MAX_FETCHES", 16),
 		MaxActiveStreams:  getInt("MAX_ACTIVE_STREAMS", 24),
 		MaxStreamsPerIP:   getInt("MAX_STREAMS_PER_IP", 16),
 	}

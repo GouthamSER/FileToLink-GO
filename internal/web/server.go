@@ -378,7 +378,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 		flush() // headers hit the wire now => browser starts the download immediately
 		return nil
 	}
-	err = wk.Stream(r.Context(), fi, from, until, w, flush, begin)
+	err = s.pool.Stream(r.Context(), wk, fi, from, until, w, flush, begin)
 	switch {
 	case err == nil:
 	case errors.Is(err, context.Canceled) || r.Context().Err() != nil:

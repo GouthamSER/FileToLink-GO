@@ -265,6 +265,8 @@ func (b *Bot) handleFile(ctx context.Context, user usr, msg *tg.Message) {
 		return
 	}
 
+	b.Pool.WarmUp(in.Info.DCID, logID) // open DC connections now, so the first click is fast
+
 	hash := media.Hash(b.Cfg.HashSecret, in.Info.MediaID)
 	stream := fmt.Sprintf("%swatch/%d?hash=%s", b.Cfg.URL, logID, hash)
 	download := fmt.Sprintf("%s%d?hash=%s", b.Cfg.URL, logID, hash)

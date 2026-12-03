@@ -55,7 +55,7 @@ func main() {
 
 	started := time.Now()
 	pool := worker.NewPool()
-	tune := worker.Tuning{Concurrency: cfg.StreamConcurrency, Prefetch: cfg.StreamPrefetch, ClientFetchs: cfg.ClientMaxFetches}
+	tune := worker.Tuning{Concurrency: cfg.StreamConcurrency, Prefetch: cfg.StreamPrefetch, ClientFetchs: cfg.ClientMaxFetches, DCConns: cfg.DCConns}
 
 	b := &bot.Bot{
 		Cfg: cfg, DB: database, Pool: pool, Started: started, Shutdown: stop,

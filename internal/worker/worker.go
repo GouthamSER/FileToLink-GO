@@ -25,6 +25,7 @@ const ChunkSize = 1024 * 1024
 const (
 	cacheTTL     = 30 * time.Minute
 	fetchTimeout = 20 * time.Second
+	coldTimeout  = 75 * time.Second
 	fetchRetries = 8
 )
 
@@ -47,8 +48,12 @@ type Worker struct {
 	API    *tg.Client
 	HomeDC int
 
-	tune Tuning
-	load atomic.Int64
+	tune     Tuning
+	load     atomic.Int64
+	inflight atomic.Int64 // getFile chunks currently being fetched through this worker
+
+	warmMu sync.Mutex
+	warm   map[int]bool // DCs this worker already holds a live connection to
 
 	gateMu    sync.Mutex // worker-wide FLOOD_WAIT gate
 	gateUntil time.Time
@@ -68,7 +73,33 @@ func New(id int, c *telegram.Client, t Tuning) *Worker {
 		ID: id, Client: c, API: tg.NewClient(c), tune: t,
 		sem:   make(chan struct{}, t.ClientFetchs),
 		cache: map[int]*media.FileInfo{},
+		warm:  map[int]bool{},
 	}
+}
+
+// isWarm reports whether the worker can talk to dc without a fresh auth transfer.
+func (w *Worker) isWarm(dc int) bool {
+	if dc == 0 || dc == w.HomeDC {
+		return true
+	}
+	w.warmMu.Lock()
+	defer w.warmMu.Unlock()
+	return w.warm[dc]
+}
+
+func (w *Worker) markWarm(dc int) {
+	if dc == 0 || dc == w.HomeDC {
+		return
+	}
+	w.warmMu.Lock()
+	w.warm[dc] = true
+	w.warmMu.Unlock()
+}
+
+func (w *Worker) gated() bool {
+	w.gateMu.Lock()
+	defer w.gateMu.Unlock()
+	return time.Now().Before(w.gateUntil)
 }
 
 // Init resolves the log channel (access hash is per account) and the home DC.
@@ -238,12 +269,14 @@ type chunk struct {
 }
 
 // Stream writes bytes [from, until] (inclusive) of the file to dst. Chunks are fetched
-// in parallel but delivered strictly in order. The caller owns load accounting.
+// in parallel, each on the best available worker of the pool (not just the one that owns
+// the HTTP request), and delivered strictly in order. primary is the worker that
+// reserved this stream; it is the fallback whenever no other worker is usable.
 //
 // begin (optional) runs once, right before the first byte is written, i.e. after the
 // first chunk was fetched OK. The HTTP layer sends headers there, so fetch failures
 // still become a proper error response instead of a hung tab.
-func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int64, dst io.Writer, flush func(), begin func() error) error {
+func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, from, until int64, dst io.Writer, flush func(), begin func() error) error {
 	began := false
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -258,8 +291,18 @@ func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int
 	getInfo := func() *media.FileInfo { curMu.RLock(); defer curMu.RUnlock(); return cur }
 	setInfo := func(n *media.FileInfo) { curMu.Lock(); cur = n; curMu.Unlock() }
 
-	pending := make(chan chan chunk, w.tune.Concurrency+w.tune.Prefetch)
-	streamSem := make(chan struct{}, w.tune.Concurrency)
+	// Bring the other bots' DC connections up in the background (one at a time) so
+	// later chunks can be spread over them without paying the slow auth export/import.
+	if fi.DCID != 0 && p.Len() > 1 {
+		p.warmUp(fi.DCID, fi.MsgID)
+	}
+
+	conc := primary.tune.Concurrency
+	if n := p.Len(); n > 1 { // more bots = more useful parallelism
+		conc = min(conc*2, conc+n)
+	}
+	pending := make(chan chan chunk, conc+primary.tune.Prefetch)
+	streamSem := make(chan struct{}, conc)
 
 	go func() {
 		defer close(pending)
@@ -278,7 +321,7 @@ func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int
 			}
 			go func(off int64) {
 				defer func() { <-streamSem }()
-				data, err := w.fetch(ctx, getInfo, setInfo, off)
+				data, err := p.fetch(ctx, primary, getInfo, setInfo, off)
 				ch <- chunk{data: data, err: err}
 			}(idx * ChunkSize)
 		}
@@ -334,18 +377,116 @@ func (w *Worker) Stream(ctx context.Context, fi *media.FileInfo, from, until int
 	return nil
 }
 
-func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
+// pick chooses the worker for one chunk: the least busy one whose connection to the
+// file's DC is already warm (primary is always allowed), skipping exclude (a worker that
+// just failed). Gated (FLOOD_WAIT) workers are heavily penalised.
+func (p *Pool) pick(primary *Worker, dc int, exclude *Worker) *Worker {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	best, bestScore := primary, int64(1<<62)
+	consider := func(w *Worker) {
+		score := w.inflight.Load()
+		if w.gated() {
+			score += 1000
+		}
+		if w == exclude {
+			score += 500
+		}
+		if score < bestScore {
+			best, bestScore = w, score
+		}
+	}
+	consider(primary)
+	for _, w := range p.workers {
+		if w != primary && w.isWarm(dc) {
+			consider(w)
+		}
+	}
+	return best
+}
+
+// warmUp opens the DC connection on every cold worker, sequentially, in the background.
+func (p *Pool) warmUp(dc, msgID int) {
+	p.warmMu.Lock()
+	if p.warming[dc] {
+		p.warmMu.Unlock()
+		return
+	}
+	var cold []*Worker
+	p.mu.RLock()
+	for _, w := range p.workers {
+		if !w.isWarm(dc) {
+			cold = append(cold, w)
+		}
+	}
+	p.mu.RUnlock()
+	if len(cold) == 0 {
+		p.warmMu.Unlock()
+		return
+	}
+	p.warming[dc] = true
+	p.warmMu.Unlock()
+
+	go func() {
+		defer func() { p.warmMu.Lock(); delete(p.warming, dc); p.warmMu.Unlock() }()
+		for _, w := range cold {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			t0 := time.Now()
+			fi, err := w.FileInfo(ctx, msgID)
+			if err == nil {
+				_, err = w.fetchOnce(ctx, fi, 0)
+			}
+			cancel()
+			if err != nil {
+				slog.Warn("warm-up failed", "worker", w.ID, "dc", dc, "ms", time.Since(t0).Milliseconds(), "err", firstLine(err))
+				continue
+			}
+			slog.Info("warm-up ok", "worker", w.ID, "dc", dc, "ms", time.Since(t0).Milliseconds())
+		}
+	}()
+}
+
+func firstLine(err error) string {
+	s := err.Error()
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
 	var lastErr error
 	floods := 0
-	refreshed := false
+	attempt := 0
 	delay := time.Second
-	for attempt := 0; attempt < fetchRetries; {
-		fi := getInfo()
+	var bad *Worker
+	refreshed := map[*Worker]bool{}
+	for attempt < fetchRetries {
+		base := getInfo()
+		wk := p.pick(primary, base.DCID, bad)
+		fi := base
+		if wk != primary { // each bot needs its own file reference / access hash
+			wfi, err := wk.FileInfo(ctx, base.MsgID)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				bad = wk
+				attempt++
+				lastErr = err
+				continue
+			}
+			fi = wfi
+		}
 		t0 := time.Now()
-		data, err := w.fetchOnce(ctx, fi, offset)
+		wk.inflight.Add(1)
+		data, err := wk.fetchOnce(ctx, fi, offset)
+		wk.inflight.Add(-1)
 		if err == nil {
 			if offset == 0 {
-				slog.Info("first chunk ok", "worker", w.ID, "msg", fi.MsgID, "dc", fi.DCID, "ms", time.Since(t0).Milliseconds())
+				slog.Info("first chunk ok", "worker", wk.ID, "msg", fi.MsgID, "dc", fi.DCID, "ms", time.Since(t0).Milliseconds())
 			}
 			return data, nil
 		}
@@ -353,29 +494,33 @@ func (w *Worker) fetch(ctx context.Context, getInfo func() *media.FileInfo, setI
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// FLOOD_WAIT is rate limiting, not a failure: pause the whole worker, retry for free.
+		// FLOOD_WAIT is rate limiting, not a failure: pause that worker, retry elsewhere.
 		if d, ok := tgerr.AsFloodWait(err); ok {
 			if floods++; floods > 60 {
 				return nil, err
 			}
-			slog.Debug("flood wait", "worker", w.ID, "wait", d)
-			w.setGate(d + 200*time.Millisecond)
+			slog.Debug("flood wait", "worker", wk.ID, "wait", d)
+			wk.setGate(d + 200*time.Millisecond)
+			bad = wk
 			continue
 		}
-		slog.Warn("chunk fetch failed", "worker", w.ID, "msg", fi.MsgID, "dc", fi.DCID, "home_dc", w.HomeDC,
-			"offset", offset, "attempt", attempt+1, "ms", time.Since(t0).Milliseconds(), "err", err)
+		slog.Warn("chunk fetch failed", "worker", wk.ID, "msg", fi.MsgID, "dc", fi.DCID, "home_dc", wk.HomeDC,
+			"offset", offset, "attempt", attempt+1, "ms", time.Since(t0).Milliseconds(), "err", firstLine(err))
 		attempt++
-		if !refreshed && tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID") {
-			refreshed = true
-			if n, rerr := w.refresh(ctx, fi.MsgID); rerr == nil {
-				setInfo(n)
-				continue
-			}
-		}
+		bad = wk
 		if tgerr.Is(err, "LOCATION_INVALID", "OFFSET_INVALID", "FILE_ID_INVALID") {
 			return nil, err
 		}
-		select { // transient: back off and retry
+		if !refreshed[wk] && tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID") {
+			refreshed[wk] = true
+			if n, rerr := wk.refresh(ctx, fi.MsgID); rerr == nil {
+				if wk == primary {
+					setInfo(n)
+				}
+				continue
+			}
+		}
+		select { // transient: back off and retry (on another worker when possible)
 		case <-time.After(delay):
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -398,7 +543,7 @@ func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64
 	if expected <= 0 {
 		return nil, io.ErrUnexpectedEOF
 	}
-	buf := make([]byte, 0, expected)
+	var buf []byte
 	for len(buf) < expected {
 		pos := offset + int64(len(buf))
 		// keep every request inside one 1 MiB-aligned block (Telegram requirement)
@@ -410,8 +555,16 @@ func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64
 		if len(part) == 0 {
 			return nil, fmt.Errorf("empty getFile reply at offset %d (have %d/%d)", pos, len(buf), expected)
 		}
+		if buf == nil {
+			if len(part) >= expected {
+				w.markWarm(fi.DCID)
+				return part[:expected], nil
+			}
+			buf = make([]byte, 0, expected)
+		}
 		buf = append(buf, part...)
 	}
+	w.markWarm(fi.DCID)
 	return buf[:expected], nil
 }
 
@@ -429,7 +582,11 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 	if err != nil {
 		return nil, err
 	}
-	rctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	timeout := fetchTimeout
+	if !w.isWarm(fi.DCID) {
+		timeout = coldTimeout // first use of a DC: auth export/import is slow on small hosts
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := api.UploadGetFile(rctx, &tg.UploadGetFileRequest{
 		Location: fi.Loc,
@@ -452,10 +609,13 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 type Pool struct {
 	mu      sync.RWMutex
 	workers map[int]*Worker
+
+	warmMu  sync.Mutex
+	warming map[int]bool
 }
 
 // NewPool creates an empty pool.
-func NewPool() *Pool { return &Pool{workers: map[int]*Worker{}} }
+func NewPool() *Pool { return &Pool{workers: map[int]*Worker{}, warming: map[int]bool{}} }
 
 // Add registers a ready worker.
 func (p *Pool) Add(w *Worker) { p.mu.Lock(); p.workers[w.ID] = w; p.mu.Unlock() }

@@ -26,6 +26,7 @@ const (
 	cacheTTL     = 30 * time.Minute
 	fetchTimeout = 20 * time.Second
 	coldTimeout  = 75 * time.Second
+	headerDelay  = 1500 * time.Millisecond
 	fetchRetries = 8
 )
 
@@ -397,8 +398,24 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 			return ctx.Err()
 		}
 		var c chunk
+		var late <-chan time.Time
+		if !began && begin != nil {
+			// First chunk slow (cold DC connection)? Send headers anyway after a moment so the
+			// browser starts the download instead of spinning on a blank tab.
+			t := time.NewTimer(headerDelay)
+			defer t.Stop()
+			late = t.C
+		}
+	wait:
 		select {
 		case c = <-ch:
+		case <-late:
+			late = nil
+			began = true
+			if err := begin(); err != nil {
+				return err
+			}
+			goto wait
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -467,6 +484,13 @@ func (p *Pool) pick(primary *Worker, dc int, exclude *Worker) *Worker {
 		}
 	}
 	return best
+}
+
+// WarmUp opens the DC connections of every bot ahead of the first download.
+func (p *Pool) WarmUp(dc, msgID int) {
+	if dc != 0 {
+		p.warmUp(dc, msgID)
+	}
 }
 
 // warmUp opens the DC connection on every cold worker, sequentially, in the background.

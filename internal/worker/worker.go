@@ -52,8 +52,9 @@ type Worker struct {
 	load     atomic.Int64
 	inflight atomic.Int64 // getFile chunks currently being fetched through this worker
 
-	warmMu sync.Mutex
-	warm   map[int]bool // DCs this worker already holds a live connection to
+	baseCtx context.Context
+	dcMu    sync.Mutex
+	dcs     map[int]*dcConn // dedicated multi-connection pools to other DCs
 
 	gateMu    sync.Mutex // worker-wide FLOOD_WAIT gate
 	gateUntil time.Time
@@ -73,28 +74,41 @@ func New(id int, c *telegram.Client, t Tuning) *Worker {
 		ID: id, Client: c, API: tg.NewClient(c), tune: t,
 		sem:   make(chan struct{}, t.ClientFetchs),
 		cache: map[int]*media.FileInfo{},
-		warm:  map[int]bool{},
+		dcs:   map[int]*dcConn{},
 	}
 }
 
-// isWarm reports whether the worker can talk to dc without a fresh auth transfer.
+// dcConn is a worker's own connection pool to a foreign DC. gotd's built-in path keeps
+// ONE connection per foreign DC behind a global lock, so every parallel chunk queued on it
+// ("acquire connection: context deadline exceeded"). Here we build a real pool once
+// (auth export/import included) in the background and share it between all chunks.
+type dcConn struct {
+	ready chan struct{}
+	api   *tg.Client
+	err   error
+}
+
+const dcConns = 4 // TCP connections per bot per foreign DC
+
 func (w *Worker) isWarm(dc int) bool {
 	if dc == 0 || dc == w.HomeDC {
 		return true
 	}
-	w.warmMu.Lock()
-	defer w.warmMu.Unlock()
-	return w.warm[dc]
+	w.dcMu.Lock()
+	e := w.dcs[dc]
+	w.dcMu.Unlock()
+	if e == nil {
+		return false
+	}
+	select {
+	case <-e.ready:
+		return e.err == nil
+	default:
+		return false
+	}
 }
 
-func (w *Worker) markWarm(dc int) {
-	if dc == 0 || dc == w.HomeDC {
-		return
-	}
-	w.warmMu.Lock()
-	w.warm[dc] = true
-	w.warmMu.Unlock()
-}
+func (w *Worker) markWarm(int) {}
 
 func (w *Worker) gated() bool {
 	w.gateMu.Lock()
@@ -105,6 +119,7 @@ func (w *Worker) gated() bool {
 // Init resolves the log channel (access hash is per account) and the home DC.
 func (w *Worker) Init(ctx context.Context, logChannelID int64) error {
 	w.HomeDC = w.Client.Config().ThisDC
+	w.baseCtx = ctx
 	slog.Info("worker ready", "id", w.ID, "home_dc", w.HomeDC)
 	ch, err := ResolveChannel(ctx, w.API, logChannelID)
 	if err != nil {
@@ -229,11 +244,60 @@ func (w *Worker) fetchInfo(ctx context.Context, msgID int) (*media.FileInfo, err
 	return nil, ErrNotFound
 }
 
-// api returns the invoker for upload.getFile. Files on another DC answer FILE_MIGRATE_x;
-// gotd's client catches that itself, opens (and caches) an authorised connection to the
-// target DC and re-sends the request. Using the plain client is the well-trodden path -
-// an explicit client.MediaOnly() pool hung forever when dialing media-only DC addresses.
-func (w *Worker) api(_ context.Context, _ int) (*tg.Client, error) { return w.API, nil }
+// api returns the client for upload.getFile on dc. Foreign DCs get a dedicated pool that is
+// created once, in the background (so a cancelled HTTP request cannot kill the setup),
+// retried on failure, and shared by every caller.
+func (w *Worker) api(ctx context.Context, dc int) (*tg.Client, error) {
+	if dc == 0 || dc == w.HomeDC {
+		return w.API, nil
+	}
+	w.dcMu.Lock()
+	e := w.dcs[dc]
+	if e == nil {
+		e = &dcConn{ready: make(chan struct{})}
+		w.dcs[dc] = e
+		go w.openDC(dc, e)
+	}
+	w.dcMu.Unlock()
+	select {
+	case <-e.ready:
+		return e.api, e.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (w *Worker) openDC(dc int, e *dcConn) {
+	base := w.baseCtx
+	if base == nil {
+		base = context.Background()
+	}
+	t0 := time.Now()
+	var err error
+	for try := 1; try <= 3; try++ {
+		ctx, cancel := context.WithTimeout(base, 60*time.Second)
+		var inv telegram.CloseInvoker
+		inv, err = w.Client.DC(ctx, dc, dcConns)
+		cancel()
+		if err == nil {
+			e.api = tg.NewClient(inv)
+			slog.Info("dc pool ready", "worker", w.ID, "dc", dc, "conns", dcConns, "ms", time.Since(t0).Milliseconds())
+			break
+		}
+		slog.Warn("dc pool failed", "worker", w.ID, "dc", dc, "try", try, "err", firstLine(err))
+		if base.Err() != nil {
+			break
+		}
+		time.Sleep(time.Duration(try) * 2 * time.Second)
+	}
+	if err != nil {
+		e.err = err
+		w.dcMu.Lock()
+		delete(w.dcs, dc) // next request starts over
+		w.dcMu.Unlock()
+	}
+	close(e.ready)
+}
 
 // waitGate blocks while a FLOOD_WAIT is active for this bot token.
 func (w *Worker) waitGate(ctx context.Context) error {
@@ -578,15 +642,18 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	api, err := w.api(ctx, fi.DCID)
-	if err != nil {
-		return nil, err
-	}
 	timeout := fetchTimeout
 	if !w.isWarm(fi.DCID) {
 		timeout = coldTimeout // first use of a DC: auth export/import is slow on small hosts
 	}
 	rctx, cancel := context.WithTimeout(ctx, timeout)
+	api, err := w.api(rctx, fi.DCID)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	cancel()
+	rctx, cancel = context.WithTimeout(ctx, fetchTimeout) // setup done: normal per-request limit
 	defer cancel()
 	res, err := api.UploadGetFile(rctx, &tg.UploadGetFileRequest{
 		Location: fi.Loc,

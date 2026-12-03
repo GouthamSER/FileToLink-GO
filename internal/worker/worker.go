@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +41,7 @@ type Tuning struct {
 	Concurrency  int // chunks in flight per stream
 	Prefetch     int // chunks buffered per stream
 	ClientFetchs int // max simultaneous getFile calls per worker
+	DCConns      int // TCP connections per bot to each foreign DC
 }
 
 // Worker wraps one logged-in bot client.
@@ -88,8 +90,6 @@ type dcConn struct {
 	api   *tg.Client
 	err   error
 }
-
-const dcConns = 4 // TCP connections per bot per foreign DC
 
 func (w *Worker) isWarm(dc int) bool {
 	if dc == 0 || dc == w.HomeDC {
@@ -278,11 +278,11 @@ func (w *Worker) openDC(dc int, e *dcConn) {
 	for try := 1; try <= 3; try++ {
 		ctx, cancel := context.WithTimeout(base, 60*time.Second)
 		var inv telegram.CloseInvoker
-		inv, err = w.Client.DC(ctx, dc, dcConns)
+		inv, err = w.Client.DC(ctx, dc, int64(max(w.tune.DCConns, 1)))
 		cancel()
 		if err == nil {
 			e.api = tg.NewClient(inv)
-			slog.Info("dc pool ready", "worker", w.ID, "dc", dc, "conns", dcConns, "ms", time.Since(t0).Milliseconds())
+			slog.Info("dc pool ready", "worker", w.ID, "dc", dc, "conns", w.tune.DCConns, "ms", time.Since(t0).Milliseconds())
 			break
 		}
 		slog.Warn("dc pool failed", "worker", w.ID, "dc", dc, "try", try, "err", firstLine(err))
@@ -534,6 +534,12 @@ func (p *Pool) warmUp(dc, msgID int) {
 	}()
 }
 
+func isConnDead(err error) bool {
+	return (strings.Contains(err.Error(), "engine was closed") ||
+		strings.Contains(err.Error(), "connection dead") ||
+		strings.Contains(err.Error(), "engine forcibly closed"))
+}
+
 func firstLine(err error) string {
 	s := err.Error()
 	for i := 0; i < len(s); i++ {
@@ -546,7 +552,7 @@ func firstLine(err error) string {
 
 func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
 	var lastErr error
-	floods := 0
+	floods, dead := 0, 0
 	attempt := 0
 	delay := time.Second
 	var bad *Worker
@@ -590,6 +596,19 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 			slog.Debug("flood wait", "worker", wk.ID, "wait", d)
 			wk.setGate(d + 200*time.Millisecond)
 			bad = wk
+			continue
+		}
+		// A pooled connection died under us (reconnect in progress): not the chunk's fault.
+		// Retry right away, elsewhere if possible, without burning an attempt.
+		if isConnDead(err) && dead < 40 {
+			dead++
+			slog.Debug("connection died, retrying", "worker", wk.ID, "offset", offset, "err", firstLine(err))
+			bad = wk
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			continue
 		}
 		slog.Warn("chunk fetch failed", "worker", wk.ID, "msg", fi.MsgID, "dc", fi.DCID, "home_dc", wk.HomeDC,

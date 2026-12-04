@@ -85,11 +85,20 @@ func New(id int, c *telegram.Client, t Tuning) *Worker {
 // ONE connection per foreign DC behind a global lock, so every parallel chunk queued on it
 // ("acquire connection: context deadline exceeded"). Here we build a real pool once
 // (auth export/import included) in the background and share it between all chunks.
+//
+// Pool connections are exclusive: one getFile at a time per connection. So the number of
+// connections IS the worker's concurrency towards that DC, and sem enforces it (requests
+// queue on sem instead of timing out inside gotd's "acquire connection").
 type dcConn struct {
 	ready chan struct{}
 	api   *tg.Client
+	sem   chan struct{}
 	err   error
 }
+
+// openSem limits how many DC pools are being set up at once (each needs an auth
+// export/import plus RSA/DH key exchanges: heavy on a small CPU, and Telegram rate-limits it).
+var openSem = make(chan struct{}, 2)
 
 func (w *Worker) isWarm(dc int) bool {
 	if dc == 0 || dc == w.HomeDC {
@@ -245,27 +254,48 @@ func (w *Worker) fetchInfo(ctx context.Context, msgID int) (*media.FileInfo, err
 	return nil, ErrNotFound
 }
 
-// api returns the client for upload.getFile on dc. Foreign DCs get a dedicated pool that is
-// created once, in the background (so a cancelled HTTP request cannot kill the setup),
-// retried on failure, and shared by every caller.
-func (w *Worker) api(ctx context.Context, dc int) (*tg.Client, error) {
-	if dc == 0 || dc == w.HomeDC {
-		return w.API, nil
-	}
+// dcFor returns the (shared, lazily created) pool entry for a foreign DC, waiting until it
+// is ready or ctx ends. Setup runs in the background so a cancelled HTTP request cannot
+// kill it; failures are retried and the entry is dropped so the next call starts over.
+func (w *Worker) dcFor(ctx context.Context, dc int) (*dcConn, error) {
 	w.dcMu.Lock()
 	e := w.dcs[dc]
 	if e == nil {
-		e = &dcConn{ready: make(chan struct{})}
+		e = &dcConn{ready: make(chan struct{}), sem: make(chan struct{}, max(w.tune.DCConns, 1))}
 		w.dcs[dc] = e
 		go w.openDC(dc, e)
 	}
 	w.dcMu.Unlock()
 	select {
 	case <-e.ready:
-		return e.api, e.err
+		return e, e.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// opening reports whether a pool for dc is currently being set up on this worker.
+func (w *Worker) opening(dc int) bool {
+	w.dcMu.Lock()
+	e := w.dcs[dc]
+	w.dcMu.Unlock()
+	if e == nil {
+		return false
+	}
+	select {
+	case <-e.ready:
+		return false
+	default:
+		return true
+	}
+}
+
+// capacity is how many getFile calls this worker can run at once towards dc.
+func (w *Worker) capacity(dc int) int {
+	if dc == 0 || dc == w.HomeDC {
+		return max(w.tune.ClientFetchs, 1)
+	}
+	return max(w.tune.DCConns, 1)
 }
 
 func (w *Worker) openDC(dc int, e *dcConn) {
@@ -276,13 +306,33 @@ func (w *Worker) openDC(dc int, e *dcConn) {
 	t0 := time.Now()
 	var err error
 	for try := 1; try <= 3; try++ {
-		ctx, cancel := context.WithTimeout(base, 60*time.Second)
+		select {
+		case openSem <- struct{}{}:
+		case <-base.Done():
+			err = base.Err()
+		}
+		if err != nil && base.Err() != nil {
+			break
+		}
+		ctx, cancel := context.WithTimeout(base, 90*time.Second)
 		var inv telegram.CloseInvoker
-		inv, err = w.Client.DC(ctx, dc, int64(max(w.tune.DCConns, 1)))
-		cancel()
+		inv, err = w.Client.DC(ctx, dc, int64(cap(e.sem)))
 		if err == nil {
-			e.api = tg.NewClient(inv)
-			slog.Info("dc pool ready", "worker", w.ID, "dc", dc, "conns", w.tune.DCConns, "ms", time.Since(t0).Milliseconds())
+			// Pool connections are created on demand; open them all now, in parallel,
+			// so the key exchanges don't happen in the middle of a download.
+			var wg sync.WaitGroup
+			c := tg.NewClient(inv)
+			for i := 1; i < cap(e.sem); i++ {
+				wg.Add(1)
+				go func() { defer wg.Done(); _, _ = c.HelpGetNearestDC(ctx) }()
+			}
+			wg.Wait()
+			e.api = c
+		}
+		cancel()
+		<-openSem
+		if err == nil {
+			slog.Info("dc pool ready", "worker", w.ID, "dc", dc, "conns", cap(e.sem), "ms", time.Since(t0).Milliseconds())
 			break
 		}
 		slog.Warn("dc pool failed", "worker", w.ID, "dc", dc, "try", try, "err", firstLine(err))
@@ -458,32 +508,49 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 	return nil
 }
 
-// pick chooses the worker for one chunk: the least busy one whose connection to the
-// file's DC is already warm (primary is always allowed), skipping exclude (a worker that
-// just failed). Gated (FLOOD_WAIT) workers are heavily penalised.
+// pick chooses the worker for one chunk. Workers whose DC pool is ready win, least loaded
+// (relative to their connection count) first. If none is ready yet, use one that is already
+// opening its pool - never start another pool per request, that stampede is what choked the
+// CPU. Only when nothing is ready or opening does primary start the first one.
+// exclude is a worker that just failed; gated (FLOOD_WAIT) workers are penalised.
 func (p *Pool) pick(primary *Worker, dc int, exclude *Worker) *Worker {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	best, bestScore := primary, int64(1<<62)
-	consider := func(w *Worker) {
-		score := w.inflight.Load()
+	score := func(w *Worker) int64 {
+		sc := w.inflight.Load() * 100 / int64(w.capacity(dc))
 		if w.gated() {
-			score += 1000
+			sc += 100000
 		}
 		if w == exclude {
-			score += 500
+			sc += 50000
 		}
-		if score < bestScore {
-			best, bestScore = w, score
-		}
+		return sc
 	}
-	consider(primary)
+	var best *Worker
+	var bestScore int64
 	for _, w := range p.workers {
-		if w != primary && w.isWarm(dc) {
-			consider(w)
+		if !w.isWarm(dc) {
+			continue
+		}
+		if sc := score(w); best == nil || sc < bestScore {
+			best, bestScore = w, sc
 		}
 	}
-	return best
+	if best != nil {
+		return best
+	}
+	for _, w := range p.workers {
+		if !w.opening(dc) {
+			continue
+		}
+		if sc := score(w); best == nil || sc < bestScore {
+			best, bestScore = w, sc
+		}
+	}
+	if best != nil {
+		return best
+	}
+	return primary
 }
 
 // WarmUp opens the DC connections of every bot ahead of the first download.
@@ -517,20 +584,30 @@ func (p *Pool) warmUp(dc, msgID int) {
 
 	go func() {
 		defer func() { p.warmMu.Lock(); delete(p.warming, dc); p.warmMu.Unlock() }()
+		queue := make(chan *Worker, len(cold))
 		for _, w := range cold {
-			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-			t0 := time.Now()
-			fi, err := w.FileInfo(ctx, msgID)
-			if err == nil {
-				_, err = w.fetchOnce(ctx, fi, 0)
-			}
-			cancel()
-			if err != nil {
-				slog.Warn("warm-up failed", "worker", w.ID, "dc", dc, "ms", time.Since(t0).Milliseconds(), "err", firstLine(err))
-				continue
-			}
-			slog.Info("warm-up ok", "worker", w.ID, "dc", dc, "ms", time.Since(t0).Milliseconds())
+			queue <- w
 		}
+		close(queue)
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ { // openSem caps real parallelism too
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for w := range queue {
+					ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+					t0 := time.Now()
+					_, err := w.dcFor(ctx, dc)
+					cancel()
+					if err != nil {
+						slog.Warn("warm-up failed", "worker", w.ID, "dc", dc, "ms", time.Since(t0).Milliseconds(), "err", firstLine(err))
+						continue
+					}
+					slog.Info("warm-up ok", "worker", w.ID, "dc", dc, "ms", time.Since(t0).Milliseconds())
+				}
+			}()
+		}
+		wg.Wait()
 	}()
 }
 
@@ -679,24 +756,34 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 	if err := w.waitGate(ctx); err != nil {
 		return nil, err
 	}
-	select {
-	case w.sem <- struct{}{}:
-		defer func() { <-w.sem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	api := w.API
+	if fi.DCID != 0 && fi.DCID != w.HomeDC {
+		timeout := fetchTimeout
+		if !w.isWarm(fi.DCID) {
+			timeout = coldTimeout // first use of a DC: auth export/import is slow on small hosts
+		}
+		sctx, scancel := context.WithTimeout(ctx, timeout)
+		e, err := w.dcFor(sctx, fi.DCID)
+		scancel()
+		if err != nil {
+			return nil, err
+		}
+		select { // one getFile per pool connection; wait here, not inside gotd
+		case e.sem <- struct{}{}:
+			defer func() { <-e.sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		api = e.api
+	} else {
+		select {
+		case w.sem <- struct{}{}:
+			defer func() { <-w.sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	timeout := fetchTimeout
-	if !w.isWarm(fi.DCID) {
-		timeout = coldTimeout // first use of a DC: auth export/import is slow on small hosts
-	}
-	rctx, cancel := context.WithTimeout(ctx, timeout)
-	api, err := w.api(rctx, fi.DCID)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	cancel()
-	rctx, cancel = context.WithTimeout(ctx, fetchTimeout) // setup done: normal per-request limit
+	rctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	res, err := api.UploadGetFile(rctx, &tg.UploadGetFileRequest{
 		Location: fi.Loc,

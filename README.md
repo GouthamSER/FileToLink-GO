@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://i.ibb.co/7tt1JH70/banner.png" alt="FileToLink-GO" width="100%">
+</p>
+
 # ⚡ FileToLink-GO
 
 Go rewrite of [FileToLink](https://github.com/GouthamSER/FileToLink) on the **[gotd/td](https://github.com/gotd/td)** MTProto framework.
@@ -64,4 +68,28 @@ internal/web            HTTP server + templates
 internal/bot            handlers, admin tools
 internal/db             MongoDB
 ```
-License: see LICENSE.
+
+## Supported versions
+| Component | Version |
+|---|---|
+| [gotd/td](https://github.com/gotd/td) | **v0.130.0** (pinned in `go.mod`) |
+| Go | **1.24+** (Docker image builds with 1.25, Heroku buildpack `go1.25`) |
+| MongoDB driver | v1.17.1 (any MongoDB 4.4+ / Atlas) |
+| Hosts run on | Koyeb, Heroku (container). Docker and Colab notebooks provided, less tested |
+
+
+## Credits & developers
+- **Developer:** [Goutham Josh](https://github.com/GouthamSER) — [@GouthamSER](https://github.com/GouthamSER)
+- Original Python bot: [FileToLink](https://github.com/GouthamSER/FileToLink)
+- MTProto framework: [gotd/td](https://github.com/gotd/td) by the gotd contributors
+- Go rewrite, streaming engine and deploy scripts built with AI assistance (Claude).
+
+## Support the project ❤️
+If this bot helps you, you can support development via **UPI**:
+
+**`gouthamjosh@sbi`**
+
+Bugs and ideas: open an issue on [GitHub](https://github.com/GouthamSER/FileToLink-GO/issues).
+
+## License
+See [LICENSE](LICENSE).

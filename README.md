@@ -26,6 +26,10 @@ go run .
 Docker: `docker build -t filetolink-go . && docker run --env-file .env -p 8080:8080 filetolink-go`.
 Same env vars as the Python bot (`SLEEP_THRESHOLD` dropped — gotd handles flood-waits). New: `HASH_SECRET`, `STREAM_*`, `CLIENT_MAX_FETCHES`, `DC_CONNS`, `MAX_*`.
 
+## Other hosts
+- **Google Colab (test only, no Docker):** open `colab/FileToLink-GO.ipynb` in Colab and run the cells; it builds with Go and uses a Cloudflare quick tunnel for the public URL.
+- **Heroku buildpack:** `heroku stack:set heroku-24 && heroku buildpacks:set heroku/go && heroku config:set GOFLAGS=-mod=mod` then `git push heroku main` (`Procfile` runs `bin/FileToLink-GO`). Run `go mod tidy` and commit `go.sum` to drop the `GOFLAGS` step. Docker route: `heroku stack:set container` (uses `heroku.yml`).
+
 ## Streaming engine
 - Each 1 MiB chunk of a download goes to the **least-busy bot** of the pool (not just the bot that took the request); chunks are delivered in order. A bot that gets a FLOOD_WAIT or an error is skipped and the chunk is retried on another bot.
 - Files on a foreign DC (e.g. DC4 while the bots live on DC5) use a **dedicated connection pool per bot** (`DC_CONNS` TCP connections, 1 `getFile` each at a time). Pools are opened in the background, at most 2 at once, and pre-warmed when a link is created; until a pool is ready only the bot(s) opening it get chunks.

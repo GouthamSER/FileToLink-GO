@@ -1,1 +1,1 @@
-web: ./filetolink
+web: bin/FileToLink-GO

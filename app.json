@@ -61,7 +61,7 @@
       "value": "1200"
     },
     "AUTO_RESTART": {
-      "description": "auto-restart every 12 hours, True/False",
+      "description": "graceful auto-restart every 3 hours (waits for active streams), True/False",
       "required": false,
       "value": "True"
     },
@@ -86,6 +86,36 @@
     "HASH_SECRET": {
       "description": "secret used to sign links (defaults to API_HASH)",
       "required": false
+    },
+    "DC_CONNS": {
+      "description": "TCP connections per bot to each foreign DC (more = faster, more RAM/CPU)",
+      "required": false,
+      "value": "3"
+    },
+    "STREAM_CONCURRENCY": {
+      "description": "chunks in flight per download stream",
+      "required": false,
+      "value": "6"
+    },
+    "STREAM_PREFETCH": {
+      "description": "chunks buffered per download stream",
+      "required": false,
+      "value": "4"
+    },
+    "CLIENT_MAX_FETCHES": {
+      "description": "simultaneous getFile calls per bot on its home DC",
+      "required": false,
+      "value": "16"
+    },
+    "MAX_ACTIVE_STREAMS": {
+      "description": "global cap of live HTTP streams",
+      "required": false,
+      "value": "24"
+    },
+    "MAX_STREAMS_PER_IP": {
+      "description": "cap of parallel streams per client IP",
+      "required": false,
+      "value": "16"
     },
     "MULTI_TOKEN1": {
       "description": "extra bot token for load balancing (must be admin in LOG_CHANNEL)",

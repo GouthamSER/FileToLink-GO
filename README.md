@@ -21,13 +21,15 @@ Features kept: force-subscribe, 2-tap revoke, `MULTI_TOKEN*` helper bots, shortl
 ```bash
 cp .env.sample .env   # fill it
 go mod tidy
-go run .
+go run .                                   # dev
+go build -o filetolink . && ./filetolink   # production binary
 ```
 Docker: `docker build -t filetolink-go . && docker run --env-file .env -p 8080:8080 filetolink-go`.
 Same env vars as the Python bot (`SLEEP_THRESHOLD` dropped — gotd handles flood-waits). New: `HASH_SECRET`, `STREAM_*`, `CLIENT_MAX_FETCHES`, `DC_CONNS`, `MAX_*`.
 
 ## Other hosts
 - **Google Colab (test only, no Docker):** open `colab/FileToLink-GO.ipynb` in Colab and run the cells; it builds with Go and uses a Cloudflare quick tunnel for the public URL.
+- **Heroku container via CLI (email + API key):** `HEROKU_EMAIL=.. HEROKU_API_KEY=.. APP_NAME=.. API_ID=.. API_HASH=.. BOT_TOKEN=.. LOG_CHANNEL=.. DATABASE_URI=.. DATABASE_NAME=.. bash deploy/heroku.sh` (installs the CLI, logs in, creates the app on the `container` stack, sets config, `git push heroku`; Heroku builds the Dockerfile). Same thing as a Colab notebook: `colab/FileToLink-GO-Heroku.ipynb`.
 - **Heroku buildpack:** `heroku stack:set heroku-24 && heroku buildpacks:set heroku/go && heroku config:set GOFLAGS=-mod=mod` then `git push heroku main` (`Procfile` runs `bin/FileToLink-GO`). Run `go mod tidy` and commit `go.sum` to drop the `GOFLAGS` step. Docker route: `heroku stack:set container` (uses `heroku.yml`).
 
 ## Streaming engine

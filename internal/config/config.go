@@ -61,6 +61,8 @@ type Config struct {
 	StreamPrefetch    int
 	ClientMaxFetches  int
 	DCConns           int
+	BufferMB          int
+	MemLimitMB        int
 	MaxActiveStreams  int
 	MaxStreamsPerIP   int
 }
@@ -127,6 +129,8 @@ func Load() (*Config, error) {
 		StreamPrefetch:    getInt("STREAM_PREFETCH", 4),
 		ClientMaxFetches:  getInt("CLIENT_MAX_FETCHES", 16),
 		DCConns:           getInt("DC_CONNS", 3),
+		BufferMB:          getInt("BUFFER_MB", 96),
+		MemLimitMB:        getInt("MEM_LIMIT_MB", 400),
 		MaxActiveStreams:  getInt("MAX_ACTIVE_STREAMS", 24),
 		MaxStreamsPerIP:   getInt("MAX_STREAMS_PER_IP", 16),
 	}

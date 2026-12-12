@@ -28,6 +28,7 @@ const (
 	fetchTimeout = 20 * time.Second
 	coldTimeout  = 75 * time.Second
 	headerDelay  = 1500 * time.Millisecond
+	slotWait     = 15 * time.Second
 	fetchRetries = 8
 )
 
@@ -42,6 +43,7 @@ type Tuning struct {
 	Prefetch     int // chunks buffered per stream
 	ClientFetchs int // max simultaneous getFile calls per worker
 	DCConns      int // TCP connections per bot to each foreign DC
+	BufferChunks int // global budget of 1 MiB chunks buffered/in flight over ALL streams (memory cap)
 }
 
 // Worker wraps one logged-in bot client.
@@ -416,8 +418,53 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 	if n := p.Len(); n > 1 { // more bots = more useful parallelism
 		conc = min(conc*2, conc+n)
 	}
-	pending := make(chan chan chunk, conc+primary.tune.Prefetch)
+	budget := p.bufSlots(primary.tune.BufferChunks)
+	// A single stream may not hog the whole budget: at least ~4 streams can run at full depth.
+	depth := max(min(conc+primary.tune.Prefetch, cap(budget)/4), 2)
+	conc = min(conc, depth)
+	pending := make(chan chan chunk, depth)
 	streamSem := make(chan struct{}, conc)
+
+	// Memory budget accounting. A token is taken before a chunk is fetched and given back
+	// once it was written to the client (or when the stream ends). Soft limit: after
+	// slotWait without a token we go on anyway so slow clients can't starve everybody.
+	var held int
+	var heldMu sync.Mutex
+	closed := false
+	take := func() {
+		select {
+		case budget <- struct{}{}:
+		case <-time.After(slotWait):
+			return
+		case <-ctx.Done():
+			return
+		}
+		heldMu.Lock()
+		if closed {
+			heldMu.Unlock()
+			<-budget
+			return
+		}
+		held++
+		heldMu.Unlock()
+	}
+	give := func() {
+		heldMu.Lock()
+		if held > 0 {
+			held--
+			<-budget
+		}
+		heldMu.Unlock()
+	}
+	defer func() {
+		cancel()
+		heldMu.Lock()
+		closed = true
+		for ; held > 0; held-- {
+			<-budget
+		}
+		heldMu.Unlock()
+	}()
 
 	go func() {
 		defer close(pending)
@@ -428,6 +475,7 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 			case <-ctx.Done():
 				return
 			}
+			take()
 			select {
 			case streamSem <- struct{}{}:
 			case <-ctx.Done():
@@ -504,6 +552,7 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 		if flush != nil {
 			flush()
 		}
+		give()
 	}
 	return nil
 }
@@ -809,6 +858,15 @@ type Pool struct {
 
 	warmMu  sync.Mutex
 	warming map[int]bool
+
+	bufOnce sync.Once
+	buf     chan struct{} // memory budget: one token per buffered 1 MiB chunk
+}
+
+// bufSlots returns the shared chunk budget (created on first use from the tuning).
+func (p *Pool) bufSlots(n int) chan struct{} {
+	p.bufOnce.Do(func() { p.buf = make(chan struct{}, max(n, 8)) })
+	return p.buf
 }
 
 // NewPool creates an empty pool.

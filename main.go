@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -40,6 +41,13 @@ func main() {
 	}
 	fmt.Println("\n████ █ ████ File 2 Link ™ (Go) ████ █ ████")
 
+	// Heroku/Koyeb kill the process when RSS passes the plan quota (R14). A soft GC limit
+	// makes the runtime collect and return memory before that. GOMEMLIMIT env wins if set.
+	if os.Getenv("GOMEMLIMIT") == "" && cfg.MemLimitMB > 0 {
+		debug.SetMemoryLimit(int64(cfg.MemLimitMB) << 20)
+		slog.Info("memory limit set", "mb", cfg.MemLimitMB, "stream_buffer_mb", cfg.BufferMB)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -55,7 +63,7 @@ func main() {
 
 	started := time.Now()
 	pool := worker.NewPool()
-	tune := worker.Tuning{Concurrency: cfg.StreamConcurrency, Prefetch: cfg.StreamPrefetch, ClientFetchs: cfg.ClientMaxFetches, DCConns: cfg.DCConns}
+	tune := worker.Tuning{Concurrency: cfg.StreamConcurrency, Prefetch: cfg.StreamPrefetch, ClientFetchs: cfg.ClientMaxFetches, DCConns: cfg.DCConns, BufferChunks: cfg.BufferMB}
 
 	b := &bot.Bot{
 		Cfg: cfg, DB: database, Pool: pool, Started: started, Shutdown: stop,

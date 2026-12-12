@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://i.ibb.co/7tt1JH70/banner.png" alt="FileToLink-GO" width="100%">
+  <img src="assets/banner.svg" alt="FileToLink-GO" width="100%">
 </p>
 
 # ⚡ FileToLink-GO
@@ -47,6 +47,8 @@ Same env vars as the Python bot (`SLEEP_THRESHOLD` dropped — gotd handles floo
 | `STREAM_PREFETCH` | 4 | chunks buffered per stream |
 | `CLIENT_MAX_FETCHES` | 16 | simultaneous `getFile` per bot on its home DC |
 | `DC_CONNS` | 3 | TCP connections per bot to each foreign DC |
+| `BUFFER_MB` | 96 | memory budget for chunks buffered over **all** streams (main RAM knob) |
+| `MEM_LIMIT_MB` | 400 | soft Go GC limit; keeps RSS under the host quota (Heroku Basic = 512). 0 = off |
 | `MAX_ACTIVE_STREAMS` / `MAX_STREAMS_PER_IP` | 24 / 16 | HTTP stream caps |
 
 Small hosts (Koyeb free): try `DC_CONNS=2`, `STREAM_CONCURRENCY=4`, `MAX_STREAMS_PER_IP=8` if the CPU saturates.
@@ -77,6 +79,8 @@ internal/db             MongoDB
 | MongoDB driver | v1.17.1 (any MongoDB 4.4+ / Atlas) |
 | Hosts run on | Koyeb, Heroku (container). Docker and Colab notebooks provided, less tested |
 
+## Logo
+`assets/logo.svg` (vector) and `assets/logo.png` (512×512, use it as the bot / channel profile picture), `assets/banner.svg` / `banner.png` (README header). Original artwork, free to use with this project.
 
 ## Credits & developers
 - **Developer:** [Goutham Josh](https://github.com/GouthamSER) — [@GouthamSER](https://github.com/GouthamSER)

@@ -117,6 +117,16 @@
       "required": false,
       "value": "16"
     },
+    "BUFFER_MB": {
+      "description": "RAM budget (MB) for buffered stream chunks across all streams (lower = less memory)",
+      "required": false,
+      "value": "96"
+    },
+    "MEM_LIMIT_MB": {
+      "description": "soft Go memory limit in MB (set below your dyno quota, Basic = 512)",
+      "required": false,
+      "value": "400"
+    },
     "MULTI_TOKEN1": {
       "description": "extra bot token for load balancing (must be admin in LOG_CHANNEL)",
       "required": false

@@ -326,7 +326,13 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 		return
 	}
 
+	// Strong validator: lets Chrome & co. resume an interrupted download (they refuse to
+	// without an ETag / Last-Modified) and honour If-Range.
+	etag := fmt.Sprintf(`"%v-%d"`, fi.MediaID, fi.Size)
 	rangeHdr := r.Header.Get("Range")
+	if ir := r.Header.Get("If-Range"); ir != "" && ir != etag {
+		rangeHdr = "" // file changed (or unknown validator): send it whole, as RFC 9110 says
+	}
 	from, until, err := parseRange(rangeHdr, fi.Size)
 	if err != nil {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", fi.Size))
@@ -353,6 +359,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 	h.Set("Content-Length", strconv.FormatInt(until-from+1, 10))
 	h.Set("Content-Disposition", disp)
 	h.Set("Accept-Ranges", "bytes")
+	h.Set("ETag", etag)
 	h.Set("Cache-Control", "no-store")
 	status := http.StatusOK
 	if rangeHdr != "" {
@@ -386,7 +393,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 	case !started:
 		// Nothing sent yet: reply with a real error instead of a hung tab.
 		slog.Error("stream failed before first byte", "msg", id, "err", err)
-		for _, k := range []string{"Content-Length", "Content-Disposition", "Content-Range", "Content-Type"} {
+		for _, k := range []string{"Content-Length", "Content-Disposition", "Content-Range", "Content-Type", "ETag"} {
 			h.Del(k)
 		}
 		http.Error(w, "Telegram fetch failed: "+err.Error(), http.StatusBadGateway)

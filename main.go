@@ -157,14 +157,49 @@ func main() {
 	slog.Info("shutdown complete. bye 👋")
 }
 
+// helperSem limits how many helper clients connect/log in at once. 20+ bots doing the
+// DC migration + auth key exchange together starve the small dyno CPU and several of
+// them time out ("migrate to dc: context deadline exceeded") and get dropped.
+var helperSem = make(chan struct{}, 4)
+
+// runHelper keeps one helper bot alive: staggered start, and a retry with backoff if the
+// start fails or the connection is lost, so a slow boot never loses a bot for good.
 func runHelper(ctx context.Context, cfg *config.Config, pool *worker.Pool, tune worker.Tuning, id int, token string) {
-	slog.Info("starting helper client", "id", id)
+	for attempt := 1; ctx.Err() == nil; attempt++ {
+		slog.Info("starting helper client", "id", id, "attempt", attempt)
+		err := runHelperOnce(ctx, cfg, pool, tune, id, token)
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Error("helper client failed (is it admin in LOG_CHANNEL?)", "id", id, "attempt", attempt, "err", err)
+		wait := time.Duration(attempt) * 15 * time.Second
+		if wait > 2*time.Minute {
+			wait = 2 * time.Minute
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func runHelperOnce(ctx context.Context, cfg *config.Config, pool *worker.Pool, tune worker.Tuning, id int, token string) error {
+	select {
+	case helperSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	var once sync.Once
+	release := func() { once.Do(func() { <-helperSem }) }
+	defer release()
+
 	c := telegram.NewClient(cfg.APIID, cfg.APIHash, telegram.Options{
 		NoUpdates:      true,
 		SessionStorage: &telegram.FileSessionStorage{Path: fmt.Sprintf("sessions/%s_%d.session", cfg.Session, id)},
 		Logger:         zap.NewNop(),
 	})
-	err := c.Run(ctx, func(ctx context.Context) error {
+	return c.Run(ctx, func(ctx context.Context) error {
 		if err := ensureBot(ctx, c, token); err != nil {
 			return err
 		}
@@ -174,13 +209,11 @@ func runHelper(ctx context.Context, cfg *config.Config, pool *worker.Pool, tune 
 		}
 		pool.Add(w)
 		defer pool.Remove(id)
+		release() // connected: let the next bot start
 		slog.Info("helper client ready", "id", id)
 		<-ctx.Done()
 		return nil
 	})
-	if err != nil && ctx.Err() == nil {
-		slog.Error("helper client failed - skipped for load balancing (is it admin in LOG_CHANNEL?)", "id", id, "err", err)
-	}
 }
 
 func ensureBot(ctx context.Context, c *telegram.Client, token string) error {

@@ -25,10 +25,10 @@ const ChunkSize = 1024 * 1024
 
 const (
 	cacheTTL     = 30 * time.Minute
-	fetchTimeout = 20 * time.Second
+	fetchTimeout = 12 * time.Second
 	coldTimeout  = 75 * time.Second
 	headerDelay  = 1500 * time.Millisecond
-	slotWait     = 15 * time.Second
+	slotWait     = 8 * time.Second
 	fetchRetries = 8
 )
 
@@ -353,6 +353,18 @@ func (w *Worker) openDC(dc int, e *dcConn) {
 }
 
 // waitGate blocks while a FLOOD_WAIT is active for this bot token.
+// errGated is returned instead of waiting when this bot is rate-limited for a while: the
+// caller re-picks another bot right away, so one FLOOD_WAIT can't stall a whole stream.
+var errGated = errors.New("worker rate-limited (flood wait)")
+
+const gateMaxWait = time.Second
+
+func (w *Worker) gateRemaining() time.Duration {
+	w.gateMu.Lock()
+	defer w.gateMu.Unlock()
+	return time.Until(w.gateUntil)
+}
+
 func (w *Worker) waitGate(ctx context.Context) error {
 	for {
 		w.gateMu.Lock()
@@ -676,9 +688,93 @@ func firstLine(err error) string {
 	return s
 }
 
+// hedgeAfter: a chunk still pending after this long is requested a second time on another
+// ready bot; the first answer wins. Without it one stuck bot (slow route, queued behind a
+// flood wait) freezes the in-order stream while later chunks pile up - the "stuck, then
+// suddenly fast" effect.
+const hedgeAfter = 4 * time.Second
+
+func (p *Pool) attempt(ctx context.Context, wk *Worker, fi *media.FileInfo, offset int64) ([]byte, *Worker, error) {
+	type result struct {
+		data []byte
+		err  error
+		wk   *Worker
+	}
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel() // stops the loser
+	out := make(chan result, 2)
+	run := func(w *Worker, f *media.FileInfo) {
+		w.inflight.Add(1)
+		d, err := w.fetchOnce(actx, f, offset)
+		w.inflight.Add(-1)
+		out <- result{d, err, w}
+	}
+	go run(wk, fi)
+	running := 1
+	hedged := false
+	var first *result
+	timer := time.NewTimer(hedgeAfter)
+	defer timer.Stop()
+	for {
+		select {
+		case r := <-out:
+			running--
+			if r.err == nil {
+				return r.data, r.wk, nil
+			}
+			if first == nil {
+				rr := r
+				first = &rr
+			}
+			if running == 0 {
+				return nil, first.wk, first.err
+			}
+		case <-timer.C:
+			if hedged {
+				continue
+			}
+			hedged = true
+			alt := p.pickOther(fi.DCID, wk)
+			if alt == nil {
+				continue
+			}
+			afi, err := alt.FileInfo(actx, fi.MsgID)
+			if err != nil {
+				continue
+			}
+			slog.Debug("hedging slow chunk", "offset", offset, "slow", wk.ID, "alt", alt.ID)
+			running++
+			go run(alt, afi)
+		case <-ctx.Done():
+			return nil, wk, ctx.Err()
+		}
+	}
+}
+
+// pickOther returns a ready, not rate-limited bot with a free slot (never "not"), or nil.
+func (p *Pool) pickOther(dc int, not *Worker) *Worker {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var best *Worker
+	var bestLoad int64
+	for _, w := range p.workers {
+		if w == not || !w.isWarm(dc) || w.gated() {
+			continue
+		}
+		l := w.inflight.Load()
+		if l >= int64(w.capacity(dc)) {
+			continue
+		}
+		if best == nil || l < bestLoad {
+			best, bestLoad = w, l
+		}
+	}
+	return best
+}
+
 func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
 	var lastErr error
-	floods, dead := 0, 0
+	floods, dead, gated := 0, 0, 0
 	attempt := 0
 	delay := time.Second
 	var bad *Worker
@@ -701,9 +797,10 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 			fi = wfi
 		}
 		t0 := time.Now()
-		wk.inflight.Add(1)
-		data, err := wk.fetchOnce(ctx, fi, offset)
-		wk.inflight.Add(-1)
+		data, used, err := p.attempt(ctx, wk, fi, offset)
+		if used != nil {
+			wk = used // errors and logs belong to the bot that actually answered
+		}
 		if err == nil {
 			if offset == 0 {
 				slog.Info("first chunk ok", "worker", wk.ID, "msg", fi.MsgID, "dc", fi.DCID, "ms", time.Since(t0).Milliseconds())
@@ -713,6 +810,19 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		// This bot is gated for a while: move on to another one immediately.
+		if errors.Is(err, errGated) {
+			if gated++; gated > 600 {
+				return nil, err
+			}
+			bad = wk
+			select {
+			case <-time.After(200 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			continue
 		}
 		// FLOOD_WAIT is rate limiting, not a failure: pause that worker, retry elsewhere.
 		if d, ok := tgerr.AsFloodWait(err); ok {
@@ -802,6 +912,9 @@ func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64
 }
 
 func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, limit int) ([]byte, error) {
+	if w.gateRemaining() > gateMaxWait {
+		return nil, errGated
+	}
 	if err := w.waitGate(ctx); err != nil {
 		return nil, err
 	}

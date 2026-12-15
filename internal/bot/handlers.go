@@ -248,11 +248,17 @@ func (b *Bot) handleFile(ctx context.Context, user usr, msg *tg.Message) {
 	if r := []rune(caption); len(r) > 1024 {
 		caption = string(r[:1024])
 	}
-	upd, err := b.api.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+	sendReq := &tg.MessagesSendMediaRequest{
 		Peer:     b.logPeer(),
 		Media:    in.Media,
 		Message:  caption,
 		RandomID: randID(),
+	}
+	var upd tg.UpdatesClass
+	err = retryFlood(ctx, func() error {
+		var e error
+		upd, e = b.api.MessagesSendMedia(ctx, sendReq) // same RandomID: safe to repeat
+		return e
 	})
 	if err != nil {
 		slog.Error("send to log channel", "err", err)
@@ -296,7 +302,7 @@ func (b *Bot) handleFile(ctx context.Context, user usr, msg *tg.Message) {
 		markup.Row(markup.URL("⬇ Download", download), markup.URL("▶ Watch", stream)),
 		markup.Row(markup.Callback("⌫ Delete", []byte(fmt.Sprintf("rv_%d_%d", logID, user.ID)))),
 	)
-	if err := b.edit(ctx, user.peer(), statusID, text, kb); err != nil {
+	if err := retryFlood(ctx, func() error { return b.edit(ctx, user.peer(), statusID, text, kb) }); err != nil {
 		slog.Error("edit status", "err", err)
 		fail("<i>Sorry, an error occurred while generating the link:</i> " + html.EscapeString(err.Error()))
 	}
@@ -384,4 +390,26 @@ func (b *Bot) cbRevoke(ctx context.Context, q *tg.UpdateBotCallbackQuery, user u
 	// first tap arms it
 	b.revokes.Store(key, time.Now().Add(revokeWindow))
 	b.answer(ctx, q, fmt.Sprintf("⚠️ Tap Delete again within %ds to permanently delete this file.", int(revokeWindow.Seconds())), true)
+}
+
+// retryFlood runs fn and, on FLOOD_WAIT up to 60 s, sleeps the demanded time and retries
+// (max 5 times) instead of surfacing the error to the user.
+func retryFlood(ctx context.Context, fn func() error) error {
+	var err error
+	for i := 0; i < 5; i++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		d, ok := tgerr.AsFloodWait(err)
+		if !ok || d > 60*time.Second {
+			return err
+		}
+		slog.Warn("flood wait, retrying", "wait", d)
+		select {
+		case <-time.After(d + 300*time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
 }

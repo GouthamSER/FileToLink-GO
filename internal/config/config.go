@@ -111,11 +111,11 @@ func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	c := &Config{
-		Session:      getenv("SESSION", "FileToLink"),
+		Session:      getenv("SESSION", "FileToLinkGO"),
 		APIHash:      env("API_HASH"),
 		BotToken:     env("BOT_TOKEN"),
 		Port:         getInt("PORT", 8080),
-		AutoRestart:  getBool("AUTO_RESTART", true),
+		AutoRestart:  getBool("AUTO_RESTART", false),
 		DatabaseURI:  env("DATABASE_URI"),
 		DatabaseName: getenv("DATABASE_NAME", "FileToLink"),
 		ISGD:         getBool("ISGD", false),
@@ -123,15 +123,15 @@ func Load() (*Config, error) {
 		ShortlinkURL: env("SHORTLINK_URL"),
 		ShortlinkAPI: env("SHORTLINK_API"),
 		MoviSrc:      getenv("MOVI_SRC", "https://cdn.jsdelivr.net/npm/movi-player@0.4.1/dist/element.js"),
-		PingInterval: time.Duration(getInt("PING_INTERVAL", 1200)) * time.Second,
+		PingInterval: time.Duration(getInt("PING_INTERVAL", 600)) * time.Second,
 
-		StreamConcurrency: getInt("STREAM_CONCURRENCY", 6),
+		StreamConcurrency: getInt("STREAM_CONCURRENCY", 8),
 		StreamPrefetch:    getInt("STREAM_PREFETCH", 3),
-		ClientMaxFetches:  getInt("CLIENT_MAX_FETCHES", 16),
+		ClientMaxFetches:  getInt("CLIENT_MAX_FETCHES", 12),
 		DCConns:           getInt("DC_CONNS", 3),
 		BufferMB:          getInt("BUFFER_MB", 96),
-		MemLimitMB:        getInt("MEM_LIMIT_MB", 400),
-		MaxActiveStreams:  getInt("MAX_ACTIVE_STREAMS", 32),
+		MemLimitMB:        getInt("MEM_LIMIT_MB", 494),
+		MaxActiveStreams:  getInt("MAX_ACTIVE_STREAMS", 24),
 		MaxStreamsPerIP:   getInt("MAX_STREAMS_PER_IP", 16),
 	}
 	// MOVI_SRI: unset -> pinned default; set to "" -> integrity check disabled.

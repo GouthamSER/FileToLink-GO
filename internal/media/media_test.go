@@ -7,7 +7,7 @@ func TestGetName(t *testing.T) {
 		{"movie.mkv", "video/x-matroska", "video", "", "movie.mkv"},
 		{"", "video/mp4", "video", "", "video_abcd1234.mp4"},
 		{"video.mp4", "video/mp4", "video", "My.Cool.Movie.2024.1080p.mp4", "My.Cool.Movie.2024.1080p.mp4"},
-		{"", "video/mp4", "video", "▶️ File Name : Show S01E01", "Show S01E01.mp4"},
+		{"", "video/mp4", "video", "Show S01E01\nsecond line", "Show S01E01.mp4"},
 		{"report.pdf", "application/pdf", "document", "random chatter", "report.pdf"},
 		{"", "image/jpeg", "photo", "", "photo_abcd1234.jpg"},
 	}

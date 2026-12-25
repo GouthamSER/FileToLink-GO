@@ -28,7 +28,10 @@ const (
 	fetchTimeout = 12 * time.Second
 	coldTimeout  = 75 * time.Second
 	headerDelay  = 1500 * time.Millisecond
-	slotWait     = 8 * time.Second
+	rpcTimeout   = 60 * time.Second // hard limit of one getFile inside gotd
+	ownSlots     = 2                // chunks every stream may buffer outside the shared budget
+	slowPenalty  = 20 * time.Second // a bot that timed out is avoided this long
+	deadAfter    = 6                // consecutive timeouts before a DC pool is rebuilt
 	fetchRetries = 8
 )
 
@@ -69,8 +72,18 @@ type Worker struct {
 	logCh     *tg.InputChannel
 	logChanID int64
 
-	cacheMu sync.Mutex
+	slowUntil atomic.Int64 // unix nanos; see penalize
+
+	cacheMu sync.Mutex // guards cache and lookups; never held across network calls
 	cache   map[int]*media.FileInfo
+	lookups map[int]*lookup
+}
+
+// lookup is one in-progress metadata fetch shared by all callers of the same message.
+type lookup struct {
+	done chan struct{}
+	fi   *media.FileInfo
+	err  error
 }
 
 // New creates a Worker. Call Init once the client is authorized.
@@ -78,8 +91,8 @@ func New(id int, c *telegram.Client, t Tuning) *Worker {
 	return &Worker{
 		ID: id, Client: c, API: tg.NewClient(c), tune: t,
 		sem:   make(chan struct{}, t.ClientFetchs),
-		cache: map[int]*media.FileInfo{},
-		dcs:   map[int]*dcConn{},
+		cache: map[int]*media.FileInfo{}, lookups: map[int]*lookup{},
+		dcs: map[int]*dcConn{},
 	}
 }
 
@@ -96,6 +109,25 @@ type dcConn struct {
 	api   *tg.Client
 	sem   chan struct{}
 	err   error
+	inv   telegram.CloseInvoker
+	fails atomic.Int32 // consecutive timeouts
+}
+
+func (w *Worker) penalize()  { w.slowUntil.Store(time.Now().Add(slowPenalty).UnixNano()) }
+func (w *Worker) slow() bool { return time.Now().UnixNano() < w.slowUntil.Load() }
+
+// dropDC discards a pool that only times out, so the next request builds a fresh one.
+func (w *Worker) dropDC(dc int, e *dcConn) {
+	w.dcMu.Lock()
+	same := w.dcs[dc] == e
+	if same {
+		delete(w.dcs, dc)
+	}
+	w.dcMu.Unlock()
+	if same && e.inv != nil {
+		slog.Warn("dc pool unresponsive, rebuilding", "worker", w.ID, "dc", dc)
+		go func() { _ = e.inv.Close() }()
+	}
 }
 
 // openSem limits how many DC pools are being set up at once (each needs an auth
@@ -192,33 +224,55 @@ func (w *Worker) cleaner(ctx context.Context) {
 func (w *Worker) Forget(msgID int) {
 	w.cacheMu.Lock()
 	delete(w.cache, msgID)
+	delete(w.lookups, msgID) // a lookup already running must not re-cache it
 	w.cacheMu.Unlock()
 }
 
 // FileInfo returns (cached) file info for a log-channel message.
 func (w *Worker) FileInfo(ctx context.Context, msgID int) (*media.FileInfo, error) {
-	w.cacheMu.Lock()
-	defer w.cacheMu.Unlock() // serialises first-time lookups of the same message
-	if fi, ok := w.cache[msgID]; ok && time.Since(fi.Fetched) < cacheTTL {
-		return fi, nil
-	}
-	fi, err := w.fetchInfo(ctx, msgID)
-	if err != nil {
-		return nil, err
-	}
-	w.cache[msgID] = fi
-	return fi, nil
+	return w.lookupInfo(ctx, msgID, false)
 }
 
 func (w *Worker) refresh(ctx context.Context, msgID int) (*media.FileInfo, error) {
+	return w.lookupInfo(ctx, msgID, true)
+}
+
+// lookupInfo serves from cache or joins the single in-flight fetch for msgID. Only callers
+// of the same message wait for each other, and each can give up through its own ctx.
+func (w *Worker) lookupInfo(ctx context.Context, msgID int, force bool) (*media.FileInfo, error) {
 	w.cacheMu.Lock()
-	defer w.cacheMu.Unlock()
-	fi, err := w.fetchInfo(ctx, msgID)
-	if err != nil {
-		return nil, err
+	if fi, ok := w.cache[msgID]; ok && !force && time.Since(fi.Fetched) < cacheTTL {
+		w.cacheMu.Unlock()
+		return fi, nil
 	}
-	w.cache[msgID] = fi
-	return fi, nil
+	l := w.lookups[msgID]
+	if l == nil {
+		l = &lookup{done: make(chan struct{})}
+		w.lookups[msgID] = l
+		base := w.baseCtx
+		if base == nil {
+			base = context.Background()
+		}
+		go func() {
+			l.fi, l.err = w.fetchInfo(base, msgID)
+			w.cacheMu.Lock()
+			if w.lookups[msgID] == l {
+				delete(w.lookups, msgID)
+				if l.err == nil {
+					w.cache[msgID] = l.fi
+				}
+			}
+			w.cacheMu.Unlock()
+			close(l.done)
+		}()
+	}
+	w.cacheMu.Unlock()
+	select {
+	case <-l.done:
+		return l.fi, l.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (w *Worker) fetchInfo(ctx context.Context, msgID int) (*media.FileInfo, error) {
@@ -329,7 +383,7 @@ func (w *Worker) openDC(dc int, e *dcConn) {
 				go func() { defer wg.Done(); _, _ = c.HelpGetNearestDC(ctx) }()
 			}
 			wg.Wait()
-			e.api = c
+			e.api, e.inv = c, inv
 		}
 		cancel()
 		<-openSem
@@ -437,36 +491,47 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 	pending := make(chan chan chunk, depth)
 	streamSem := make(chan struct{}, conc)
 
-	// Memory budget accounting. A token is taken before a chunk is fetched and given back
-	// once it was written to the client (or when the stream ends). Soft limit: after
-	// slotWait without a token we go on anyway so slow clients can't starve everybody.
-	var held int
+	// Memory budget accounting. Every stream owns ownSlots chunks, so it always moves even
+	// when other (slow or paused) clients hold the whole shared budget. Anything beyond
+	// that comes from the shared budget. Slots return once a chunk was written out.
+	own := make(chan struct{}, ownSlots)
+	var held int // shared tokens held by this stream
 	var heldMu sync.Mutex
 	closed := false
-	take := func() {
-		select {
-		case budget <- struct{}{}:
-		case <-time.After(slotWait):
-			return
-		case <-ctx.Done():
-			return
-		}
+	shared := func() {
 		heldMu.Lock()
+		defer heldMu.Unlock()
 		if closed {
-			heldMu.Unlock()
 			<-budget
 			return
 		}
 		held++
-		heldMu.Unlock()
+	}
+	take := func() {
+		select {
+		case own <- struct{}{}:
+			return
+		default:
+		}
+		select {
+		case own <- struct{}{}:
+		case budget <- struct{}{}:
+			shared()
+		case <-ctx.Done():
+		}
 	}
 	give := func() {
 		heldMu.Lock()
+		defer heldMu.Unlock()
 		if held > 0 {
 			held--
 			<-budget
+			return
 		}
-		heldMu.Unlock()
+		select {
+		case <-own:
+		default:
+		}
 	}
 	defer func() {
 		cancel()
@@ -584,6 +649,9 @@ func (p *Pool) pick(primary *Worker, dc int, exclude *Worker) *Worker {
 		}
 		if w == exclude {
 			sc += 50000
+		}
+		if w.slow() {
+			sc += 20000
 		}
 		return sc
 	}
@@ -711,7 +779,6 @@ func (p *Pool) attempt(ctx context.Context, wk *Worker, fi *media.FileInfo, offs
 	}
 	go run(wk, fi)
 	running := 1
-	hedged := false
 	var first *result
 	timer := time.NewTimer(hedgeAfter)
 	defer timer.Stop()
@@ -723,49 +790,52 @@ func (p *Pool) attempt(ctx context.Context, wk *Worker, fi *media.FileInfo, offs
 				return r.data, r.wk, nil
 			}
 			if first == nil {
-				rr := r
-				first = &rr
+				first = &r
 			}
 			if running == 0 {
 				return nil, first.wk, first.err
 			}
 		case <-timer.C:
-			if hedged {
-				continue
-			}
-			hedged = true
 			alt := p.pickOther(fi.DCID, wk)
 			if alt == nil {
 				continue
 			}
-			afi, err := alt.FileInfo(actx, fi.MsgID)
-			if err != nil {
-				continue
-			}
-			slog.Debug("hedging slow chunk", "offset", offset, "slow", wk.ID, "alt", alt.ID)
 			running++
-			go run(alt, afi)
+			// lookup runs aside: it must never delay the first bot's answer
+			go func() {
+				afi := fi
+				if alt != wk {
+					var err error
+					if afi, err = alt.FileInfo(actx, fi.MsgID); err != nil {
+						out <- result{nil, err, alt}
+						return
+					}
+				}
+				slog.Debug("hedging slow chunk", "offset", offset, "slow", wk.ID, "alt", alt.ID)
+				run(alt, afi)
+			}()
 		case <-ctx.Done():
 			return nil, wk, ctx.Err()
 		}
 	}
 }
 
-// pickOther returns a ready, not rate-limited bot with a free slot (never "not"), or nil.
+// pickOther returns a ready, healthy bot with a free slot, preferring any bot over "not".
+// With no other choice "not" itself is returned (the retry uses another pool connection).
 func (p *Pool) pickOther(dc int, not *Worker) *Worker {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	var best *Worker
 	var bestLoad int64
 	for _, w := range p.workers {
-		if w == not || !w.isWarm(dc) || w.gated() {
+		if !w.isWarm(dc) || w.gated() || (w != not && w.slow()) {
 			continue
 		}
 		l := w.inflight.Load()
 		if l >= int64(w.capacity(dc)) {
 			continue
 		}
-		if best == nil || l < bestLoad {
+		if best == nil || (best == not && w != not) || (w != not && l < bestLoad) {
 			best, bestLoad = w, l
 		}
 	}
@@ -774,9 +844,10 @@ func (p *Pool) pickOther(dc int, not *Worker) *Worker {
 
 func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
 	var lastErr error
-	floods, dead, gated := 0, 0, 0
+	floods, dead := 0, 0
 	attempt := 0
 	delay := time.Second
+	var floodStart time.Time
 	var bad *Worker
 	refreshed := map[*Worker]bool{}
 	for attempt < fetchRetries {
@@ -789,12 +860,13 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				bad = wk
-				attempt++
-				lastErr = err
-				continue
+				if !errors.Is(err, ErrNotFound) {
+					wk.penalize() // can't read the message: don't pick it again for a while
+				}
+				bad, wk = wk, primary
+			} else {
+				fi = wfi
 			}
-			fi = wfi
 		}
 		t0 := time.Now()
 		data, used, err := p.attempt(ctx, wk, fi, offset)
@@ -813,7 +885,10 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 		}
 		// This bot is gated for a while: move on to another one immediately.
 		if errors.Is(err, errGated) {
-			if gated++; gated > 600 {
+			if floodStart.IsZero() {
+				floodStart = time.Now()
+			}
+			if time.Since(floodStart) > 3*time.Minute {
 				return nil, err
 			}
 			bad = wk
@@ -851,6 +926,9 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 			"offset", offset, "attempt", attempt+1, "ms", time.Since(t0).Milliseconds(), "err", firstLine(err))
 		attempt++
 		bad = wk
+		if errors.Is(err, context.DeadlineExceeded) {
+			wk.penalize()
+		}
 		if tgerr.Is(err, "LOCATION_INVALID", "OFFSET_INVALID", "FILE_ID_INVALID") {
 			return nil, err
 		}
@@ -918,7 +996,8 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 	if err := w.waitGate(ctx); err != nil {
 		return nil, err
 	}
-	api := w.API
+	api, sem := w.API, w.sem
+	var pool *dcConn
 	if fi.DCID != 0 && fi.DCID != w.HomeDC {
 		timeout := fetchTimeout
 		if !w.isWarm(fi.DCID) {
@@ -930,36 +1009,57 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 		if err != nil {
 			return nil, err
 		}
-		select { // one getFile per pool connection; wait here, not inside gotd
-		case e.sem <- struct{}{}:
-			defer func() { <-e.sem }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		api, sem, pool = e.api, e.sem, e
+	}
+	select { // one getFile per pool connection; wait here, not inside gotd
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	// The RPC is deliberately NOT tied to ctx: gotd's pool loses a connection slot for good
+	// if a request is cancelled while its connection is still being (re)created. We stop
+	// waiting on our side; the call finishes in the background and then frees its slot.
+	type reply struct {
+		res tg.UploadFileClass
+		err error
+	}
+	out := make(chan reply, 1)
+	base := context.WithoutCancel(ctx)
+	go func() {
+		defer func() { <-sem }()
+		rctx, cancel := context.WithTimeout(base, rpcTimeout)
+		defer cancel()
+		res, err := api.UploadGetFile(rctx, &tg.UploadGetFileRequest{
+			Location: fi.Loc,
+			Offset:   offset,
+			Limit:    limit,
+		})
+		out <- reply{res, err}
+	}()
+	t := time.NewTimer(fetchTimeout)
+	defer t.Stop()
+	select {
+	case r := <-out:
+		if r.err != nil {
+			return nil, r.err
 		}
-		api = e.api
-	} else {
-		select {
-		case w.sem <- struct{}{}:
-			defer func() { <-w.sem }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if pool != nil {
+			pool.fails.Store(0)
 		}
+		f, ok := r.res.(*tg.UploadFile)
+		if !ok {
+			return nil, errors.New("unexpected CDN redirect")
+		}
+		return f.Bytes, nil
+	case <-t.C:
+		if pool != nil && pool.fails.Add(1) >= deadAfter {
+			w.dropDC(fi.DCID, pool)
+		}
+		return nil, fmt.Errorf("getFile: %w", context.DeadlineExceeded)
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	rctx, cancel := context.WithTimeout(ctx, fetchTimeout)
-	defer cancel()
-	res, err := api.UploadGetFile(rctx, &tg.UploadGetFileRequest{
-		Location: fi.Loc,
-		Offset:   offset,
-		Limit:    limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	f, ok := res.(*tg.UploadFile)
-	if !ok {
-		return nil, errors.New("unexpected CDN redirect")
-	}
-	return f.Bytes, nil
 }
 
 // ───────────────────────── pool ─────────────────────────
@@ -997,8 +1097,8 @@ func (p *Pool) Len() int { p.mu.RLock(); defer p.mu.RUnlock(); return len(p.work
 // Acquire atomically picks the least-busy worker and reserves a slot on it.
 // Call the returned release func when the stream ends.
 func (p *Pool) Acquire() (*Worker, func(), bool) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	var best *Worker
 	for _, w := range p.workers {
 		if best == nil || w.Load() < best.Load() || (w.Load() == best.Load() && w.ID < best.ID) {

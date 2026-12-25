@@ -180,11 +180,7 @@ func bestPhotoSize(sizes []tg.PhotoSizeClass) (string, int64) {
 // ───────────────────────── naming ─────────────────────────
 
 var (
-	extRe        = regexp.MustCompile(`^\.[a-zA-Z0-9]{1,6}$`)
-	mdLinkRe     = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
-	htmlLinkRe   = regexp.MustCompile(`(?is)<a\s+[^>]*>(.*?)</a>`)
-	htmlTagRe    = regexp.MustCompile(`<[^>]+>`)
-	namePrefixRe = regexp.MustCompile(`(?i)^[▶\x{fe0f}•\s📂🎬-]*(?:File\s*Name|Filename|Title|Name)\s*:\s*`)
+	extRe = regexp.MustCompile(`^\.[a-zA-Z0-9]{1,6}$`)
 )
 
 var mimeExt = map[string]string{
@@ -292,17 +288,11 @@ func GetName(raw, mt, kind, caption, uniqueID string) string {
 
 	candidate, explicit := "", false
 	if caption != "" {
-		c := mdLinkRe.ReplaceAllString(caption, "[$1]")
-		c = htmlLinkRe.ReplaceAllString(c, "$1")
-		c = htmlTagRe.ReplaceAllString(c, "")
-		for _, ln := range strings.Split(c, "\n") {
+		// keep the caption exactly as written (same as the Python bot); first line only
+		for _, ln := range strings.Split(caption, "\n") {
 			if ln = strings.TrimSpace(ln); ln != "" {
-				first := strings.ReplaceAll(ln, "\t", " ")
-				first = strings.TrimSpace(namePrefixRe.ReplaceAllString(first, ""))
-				if ValidExt(splitExt(first)[1]) {
-					explicit = true
-				}
-				candidate = first
+				candidate = strings.ReplaceAll(ln, "\t", " ")
+				explicit = ValidExt(splitExt(candidate)[1])
 				break
 			}
 		}
@@ -325,9 +315,10 @@ func GetName(raw, mt, kind, caption, uniqueID string) string {
 		if !ValidExt(rawExt) {
 			rawExt = ext
 		}
-		trunc := strings.HasPrefix(candStem, strings.TrimRight(rawStem, "._- ")) ||
-			(len([]rune(rawStem)) >= 20 && strings.Contains(candStem, runePrefix(rawStem, 25))) ||
-			(len([]rune(rawStem)) >= 45 && strings.HasPrefix(candStem, runePrefix(rawStem, 40)))
+		candL, rawL := strings.ToLower(candStem), strings.ToLower(rawStem)
+		trunc := strings.HasPrefix(candL, strings.TrimRight(rawL, "._- ")) ||
+			(len([]rune(rawL)) >= 20 && strings.Contains(candL, runePrefix(rawL, 25))) ||
+			(len([]rune(rawL)) >= 45 && strings.HasPrefix(candL, runePrefix(rawL, 40)))
 		lr := strings.ToLower(rawStem)
 		generic := false
 		for _, p := range []string{"video_", "file_", "vid_", "aud_", "img_", "doc_"} {
@@ -340,7 +331,10 @@ func GetName(raw, mt, kind, caption, uniqueID string) string {
 			generic = true
 		}
 		longer := explicit && len(candidate) > len(raw)
-		if trunc || generic || longer {
+		// same name but longer: Telegram cut the real one
+		sameStart := len(candidate) > len(raw) &&
+			(strings.EqualFold(runePrefix(candidate, 12), runePrefix(raw, 12)) || strings.Contains(candL, runePrefix(rawL, 20)))
+		if trunc || generic || longer || sameStart {
 			fe := rawExt
 			if fe == "" {
 				fe = ext

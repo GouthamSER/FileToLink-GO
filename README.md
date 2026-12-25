@@ -1,8 +1,5 @@
 <p align="center">
-  <img src="https://i.ibb.co/2TJ1Kgd/photo-2026-12-24-20-24-35.jpg" alt="FileToLink-GO" width="15%" height="15%">
-</p>
-<p align="center">
-    Under Testing ...Go Framework...<br>
+  <img src="assets/banner.svg" alt="FileToLink-GO" width="100%">
 </p>
 
 # ⚡ FileToLink-GO

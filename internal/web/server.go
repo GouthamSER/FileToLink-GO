@@ -23,6 +23,23 @@ import (
 	"github.com/GouthamSER/FileToLink-GO/internal/worker"
 )
 
+const (
+	slotWait     = 45 * time.Second // queue for a free stream slot before "busy"
+	writeTimeout = 5 * time.Minute  // client reading nothing this long is dropped (it can resume)
+)
+
+// deadlineWriter renews the write deadline before every chunk, so a dead or frozen client
+// cannot keep its slot and buffers forever.
+type deadlineWriter struct {
+	w  http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (d deadlineWriter) Write(b []byte) (int, error) {
+	_ = d.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return d.w.Write(b)
+}
+
 // Server is the HTTP front-end.
 type Server struct {
 	cfg   *config.Config
@@ -295,10 +312,14 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 			s.ipMu.Unlock()
 		}()
 
+		wait := time.NewTimer(slotWait)
+		defer wait.Stop()
 		select {
 		case s.slots <- struct{}{}:
 			defer func() { <-s.slots }()
-		default:
+		case <-r.Context().Done():
+			return
+		case <-wait.C:
 			w.Header().Set("Retry-After", "2")
 			http.Error(w, "Server busy, retry shortly", http.StatusServiceUnavailable)
 			return
@@ -351,7 +372,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 	clean := strings.ReplaceAll(name, `"`, "_")
 	disp := `attachment; filename="` + clean + `"`
 	if !isASCII(clean) {
-		disp = "attachment; filename*=UTF-8''" + url.PathEscape(clean)
+		disp = "attachment; filename*=UTF-8''" + strings.ReplaceAll(url.QueryEscape(clean), "+", "%20")
 	}
 
 	h := w.Header()
@@ -385,7 +406,9 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 		flush() // headers hit the wire now => browser starts the download immediately
 		return nil
 	}
-	err = s.pool.Stream(r.Context(), wk, fi, from, until, w, flush, begin)
+	rc := http.NewResponseController(w)
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }() // keep-alive reuses the connection
+	err = s.pool.Stream(r.Context(), wk, fi, from, until, deadlineWriter{w, rc}, flush, begin)
 	switch {
 	case err == nil:
 	case errors.Is(err, context.Canceled) || r.Context().Err() != nil:

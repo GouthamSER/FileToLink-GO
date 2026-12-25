@@ -44,7 +44,8 @@ func (b *Bot) onMessage(ctx context.Context, e tg.Entities, u *tg.UpdateNewMessa
 		b.command(ctx, user, msg, cmd, args)
 		return
 	}
-	if msg.Media != nil {
+	switch msg.Media.(type) { // text with a link preview is not a file
+	case *tg.MessageMediaDocument, *tg.MessageMediaPhoto:
 		b.handleFile(ctx, user, msg)
 	}
 }

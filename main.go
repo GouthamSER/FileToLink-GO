@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,15 +62,21 @@ func main() {
 		database.Close(c)
 	}()
 
+	// A wanted restart (auto, /restart, network error) re-executes the binary in place.
+	// Just exiting is not enough: Railway's default "On Failure" policy (and others like
+	// it) leaves a process that exited with code 0 stopped.
+	var again atomic.Bool
+	restart := func() { again.Store(true); stop() }
+
 	started := time.Now()
 	pool := worker.NewPool()
 	tune := worker.Tuning{Concurrency: cfg.StreamConcurrency, Prefetch: cfg.StreamPrefetch, ClientFetchs: cfg.ClientMaxFetches, DCConns: cfg.DCConns, BufferChunks: cfg.BufferMB}
 
 	b := &bot.Bot{
-		Cfg: cfg, DB: database, Pool: pool, Started: started, Shutdown: stop,
+		Cfg: cfg, DB: database, Pool: pool, Started: started, Shutdown: restart,
 		Short: shortener.New(cfg.ISGD, cfg.Shortlink, cfg.ShortlinkURL, cfg.ShortlinkAPI),
 	}
-	sup := &supervisor.Supervisor{Active: pool.Active, Notify: b.Notify, Shutdown: stop}
+	sup := &supervisor.Supervisor{Active: pool.Active, Notify: b.Notify, Shutdown: restart}
 	srv := web.New(cfg, pool, started)
 	srv.OnFatalError = sup.OnError
 
@@ -124,7 +131,7 @@ func main() {
 			go selfPing(ctx, cfg)
 			if cfg.AutoRestart {
 				slog.Info("Auto Restart: ON", "interval", restartInterval)
-				go autoRestart(ctx, pool, b, stop)
+				go autoRestart(ctx, pool, b, restart)
 			} else {
 				slog.Info("Auto Restart: OFF")
 			}
@@ -153,6 +160,17 @@ func main() {
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
+	}
+	if again.Load() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		database.Close(c) // Exec skips deferred calls
+		cancel()
+		exe, err := os.Executable()
+		if err == nil {
+			slog.Info("restarting process in place")
+			err = syscall.Exec(exe, os.Args, os.Environ())
+		}
+		fatal(fmt.Errorf("restart: %w", err)) // non-zero exit, so the platform restarts us
 	}
 	slog.Info("shutdown complete. bye 👋")
 }
@@ -246,7 +264,7 @@ func autoRestart(ctx context.Context, pool *worker.Pool, b *bot.Bot, stop func()
 	now := time.Now().In(supervisor.IST()).Format("02-01-2006 | 03:04:05 PM")
 	b.Notify(fmt.Sprintf("♻️ <b>Auto Restart Triggered</b>\n\n⏰ Time: <code>%s</code>\n🕕 Interval: <code>%d Hours</code>", now, int(restartInterval.Hours())))
 	slog.Info("restarting bot", "after", restartInterval)
-	stop() // clean exit; platform supervisor respawns the process
+	stop() // main re-executes the process
 }
 
 // selfPing keeps free-tier hosts awake.

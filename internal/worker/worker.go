@@ -28,6 +28,7 @@ const (
 	fetchTimeout = 12 * time.Second
 	coldTimeout  = 75 * time.Second
 	headerDelay  = 1500 * time.Millisecond
+	slowChunk    = 5 * time.Second  // a download waiting this long for data is logged
 	rpcTimeout   = 60 * time.Second // hard limit of one getFile inside gotd
 	ownSlots     = 2                // chunks every stream may buffer outside the shared budget
 	slowPenalty  = 20 * time.Second // a bot that timed out is avoided this long
@@ -581,6 +582,7 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 			defer t.Stop()
 			late = t.C
 		}
+		asked := time.Now()
 	wait:
 		select {
 		case c = <-ch:
@@ -596,6 +598,9 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 		}
 		if c.err != nil {
 			return c.err
+		}
+		if d := time.Since(asked); d > slowChunk {
+			slog.Warn("slow chunk", "msg", fi.MsgID, "offset", idx*ChunkSize, "waited_ms", d.Milliseconds())
 		}
 		data := c.data
 		if idx == first {

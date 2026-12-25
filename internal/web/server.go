@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -31,13 +32,16 @@ const (
 // deadlineWriter renews the write deadline before every chunk, so a dead or frozen client
 // cannot keep its slot and buffers forever.
 type deadlineWriter struct {
-	w  http.ResponseWriter
-	rc *http.ResponseController
+	w    http.ResponseWriter
+	rc   *http.ResponseController
+	sent int64
 }
 
-func (d deadlineWriter) Write(b []byte) (int, error) {
+func (d *deadlineWriter) Write(b []byte) (int, error) {
 	_ = d.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
-	return d.w.Write(b)
+	n, err := d.w.Write(b)
+	d.sent += int64(n)
+	return n, err
 }
 
 // Server is the HTTP front-end.
@@ -270,7 +274,14 @@ func parseRange(h string, size int64) (int64, int64, error) {
 	return start, min(end, size-1), nil
 }
 
+var onRailway = os.Getenv("RAILWAY_ENVIRONMENT") != ""
+
 func clientIP(r *http.Request) string {
+	// Railway's edge overwrites X-Real-IP with the client address; the last X-Forwarded-For
+	// entry there can be a proxy, which would make unrelated users share one per-IP limit.
+	if ip := r.Header.Get("X-Real-IP"); onRailway && ip != "" {
+		return ip
+	}
 	// PaaS routers append the real client IP as the LAST X-Forwarded-For entry.
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		parts := strings.Split(xff, ",")
@@ -408,7 +419,10 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, p string) {
 	}
 	rc := http.NewResponseController(w)
 	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }() // keep-alive reuses the connection
-	err = s.pool.Stream(r.Context(), wk, fi, from, until, deadlineWriter{w, rc}, flush, begin)
+	out := &deadlineWriter{w: w, rc: rc}
+	t0 := time.Now()
+	err = s.pool.Stream(r.Context(), wk, fi, from, until, out, flush, begin)
+	slog.Info("stream end", "msg", id, "from", from, "sent", out.sent, "want", until-from+1, "sec", int(time.Since(t0).Seconds()), "ip", ip)
 	switch {
 	case err == nil:
 	case errors.Is(err, context.Canceled) || r.Context().Err() != nil:

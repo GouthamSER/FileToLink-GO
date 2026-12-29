@@ -90,7 +90,7 @@
     "DC_CONNS": {
       "description": "TCP connections per bot to each foreign DC (more = faster, more RAM/CPU)",
       "required": false,
-      "value": "3"
+      "value": "4"
     },
     "STREAM_CONCURRENCY": {
       "description": "chunks in flight per download stream",

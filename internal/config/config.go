@@ -128,7 +128,7 @@ func Load() (*Config, error) {
 		StreamConcurrency: getInt("STREAM_CONCURRENCY", 6),
 		StreamPrefetch:    getInt("STREAM_PREFETCH", 3),
 		ClientMaxFetches:  getInt("CLIENT_MAX_FETCHES", 16),
-		DCConns:           getInt("DC_CONNS", 3),
+		DCConns:           getInt("DC_CONNS", 4),
 		BufferMB:          getInt("BUFFER_MB", 96),
 		MemLimitMB:        getInt("MEM_LIMIT_MB", 400),
 		MaxActiveStreams:  getInt("MAX_ACTIVE_STREAMS", 32),

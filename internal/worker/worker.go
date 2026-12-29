@@ -23,6 +23,32 @@ import (
 // ChunkSize is the Telegram upload.getFile part size (1 MiB, must divide 1 MiB).
 const ChunkSize = 1024 * 1024
 
+// startPart is the piece size for the first MiB of a response. A player seeking (VLC) gets
+// data after 256 KiB instead of 1 MiB, and nothing before that piece is downloaded.
+const startPart = 256 * 1024
+
+// unit is one piece of the file to fetch; off is a multiple of size.
+type unit struct {
+	off  int64
+	size int
+}
+
+func plan(from, until int64) func(yield func(unit) bool) {
+	return func(yield func(unit) bool) {
+		block := from - from%ChunkSize + ChunkSize
+		for o := from - from%startPart; o < block && o <= until; o += startPart {
+			if !yield(unit{o, startPart}) {
+				return
+			}
+		}
+		for o := block; o <= until; o += ChunkSize {
+			if !yield(unit{o, ChunkSize}) {
+				return
+			}
+		}
+	}
+}
+
 const (
 	cacheTTL     = 30 * time.Minute
 	fetchTimeout = 12 * time.Second
@@ -67,7 +93,8 @@ type Worker struct {
 
 	gateMu    sync.Mutex // worker-wide FLOOD_WAIT gate
 	gateUntil time.Time
-	sem       chan struct{}
+	sem       chan struct{} // home DC: getFile calls somebody is waiting for
+	raw       chan struct{} // home DC: all running calls, including abandoned ones
 
 	chanMu    sync.RWMutex
 	logCh     *tg.InputChannel
@@ -92,6 +119,7 @@ func New(id int, c *telegram.Client, t Tuning) *Worker {
 	return &Worker{
 		ID: id, Client: c, API: tg.NewClient(c), tune: t,
 		sem:   make(chan struct{}, t.ClientFetchs),
+		raw:   make(chan struct{}, 2*t.ClientFetchs),
 		cache: map[int]*media.FileInfo{}, lookups: map[int]*lookup{},
 		dcs: map[int]*dcConn{},
 	}
@@ -108,7 +136,8 @@ func New(id int, c *telegram.Client, t Tuning) *Worker {
 type dcConn struct {
 	ready chan struct{}
 	api   *tg.Client
-	sem   chan struct{}
+	sem   chan struct{} // calls somebody is waiting for
+	raw   chan struct{} // all running calls; its size is the number of pool connections
 	err   error
 	inv   telegram.CloseInvoker
 	fails atomic.Int32 // consecutive timeouts
@@ -318,7 +347,8 @@ func (w *Worker) dcFor(ctx context.Context, dc int) (*dcConn, error) {
 	w.dcMu.Lock()
 	e := w.dcs[dc]
 	if e == nil {
-		e = &dcConn{ready: make(chan struct{}), sem: make(chan struct{}, max(w.tune.DCConns, 1))}
+		n := max(w.tune.DCConns, 1)
+		e = &dcConn{ready: make(chan struct{}), sem: make(chan struct{}, n), raw: make(chan struct{}, 2*n)}
 		w.dcs[dc] = e
 		go w.openDC(dc, e)
 	}
@@ -373,7 +403,7 @@ func (w *Worker) openDC(dc int, e *dcConn) {
 		}
 		ctx, cancel := context.WithTimeout(base, 90*time.Second)
 		var inv telegram.CloseInvoker
-		inv, err = w.Client.DC(ctx, dc, int64(cap(e.sem)))
+		inv, err = w.Client.DC(ctx, dc, int64(cap(e.raw)))
 		if err == nil {
 			// Pool connections are created on demand; open them all now, in parallel,
 			// so the key exchanges don't happen in the middle of a download.
@@ -465,11 +495,6 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	first := from / ChunkSize
-	last := until / ChunkSize
-	firstCut := int(from - first*ChunkSize)
-	lastCut := int(until%ChunkSize) + 1
-
 	cur := fi
 	var curMu sync.RWMutex
 	getInfo := func() *media.FileInfo { curMu.RLock(); defer curMu.RUnlock(); return cur }
@@ -483,7 +508,7 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 
 	conc := primary.tune.Concurrency
 	if n := p.Len(); n > 1 { // more bots = more useful parallelism
-		conc = min(conc*2, conc+n)
+		conc = max(min(conc*2, conc+n), min(3*n, 24))
 	}
 	budget := p.bufSlots(primary.tune.BufferChunks)
 	// A single stream may not hog the whole budget: at least ~4 streams can run at full depth.
@@ -546,7 +571,7 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 
 	go func() {
 		defer close(pending)
-		for idx := first; idx <= last; idx++ {
+		for u := range plan(from, until) {
 			ch := make(chan chunk, 1)
 			select {
 			case pending <- ch:
@@ -560,15 +585,15 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 				ch <- chunk{err: ctx.Err()}
 				return
 			}
-			go func(off int64) {
+			go func() {
 				defer func() { <-streamSem }()
-				data, err := p.fetch(ctx, primary, getInfo, setInfo, off)
+				data, err := p.fetch(ctx, primary, getInfo, setInfo, u)
 				ch <- chunk{data: data, err: err}
-			}(idx * ChunkSize)
+			}()
 		}
 	}()
 
-	for idx := first; idx <= last; idx++ {
+	for u := range plan(from, until) {
 		ch, ok := <-pending
 		if !ok {
 			return ctx.Err()
@@ -600,26 +625,15 @@ func (p *Pool) Stream(ctx context.Context, primary *Worker, fi *media.FileInfo, 
 			return c.err
 		}
 		if d := time.Since(asked); d > slowChunk {
-			slog.Warn("slow chunk", "msg", fi.MsgID, "offset", idx*ChunkSize, "waited_ms", d.Milliseconds())
+			slog.Warn("slow chunk", "msg", fi.MsgID, "offset", u.off, "waited_ms", d.Milliseconds())
 		}
 		data := c.data
-		if idx == first {
-			if firstCut > len(data) {
-				return io.ErrUnexpectedEOF
-			}
-			data = data[firstCut:]
-			if idx == last {
-				n := lastCut - firstCut
-				if n < len(data) {
-					data = data[:n]
-				}
-			}
-		} else if idx == last && lastCut < len(data) {
-			data = data[:lastCut]
-		}
-		if len(data) == 0 {
+		lo := max(from-u.off, 0)
+		hi := min(until-u.off+1, int64(len(data)))
+		if lo >= hi {
 			return io.ErrUnexpectedEOF
 		}
+		data = data[lo:hi]
 		if !began {
 			began = true
 			if begin != nil {
@@ -767,7 +781,7 @@ func firstLine(err error) string {
 // suddenly fast" effect.
 const hedgeAfter = 4 * time.Second
 
-func (p *Pool) attempt(ctx context.Context, wk *Worker, fi *media.FileInfo, offset int64) ([]byte, *Worker, error) {
+func (p *Pool) attempt(ctx context.Context, wk *Worker, fi *media.FileInfo, u unit) ([]byte, *Worker, error) {
 	type result struct {
 		data []byte
 		err  error
@@ -778,7 +792,7 @@ func (p *Pool) attempt(ctx context.Context, wk *Worker, fi *media.FileInfo, offs
 	out := make(chan result, 2)
 	run := func(w *Worker, f *media.FileInfo) {
 		w.inflight.Add(1)
-		d, err := w.fetchOnce(actx, f, offset)
+		d, err := w.fetchOnce(actx, f, u)
 		w.inflight.Add(-1)
 		out <- result{d, err, w}
 	}
@@ -816,7 +830,7 @@ func (p *Pool) attempt(ctx context.Context, wk *Worker, fi *media.FileInfo, offs
 						return
 					}
 				}
-				slog.Debug("hedging slow chunk", "offset", offset, "slow", wk.ID, "alt", alt.ID)
+				slog.Debug("hedging slow chunk", "offset", u.off, "slow", wk.ID, "alt", alt.ID)
 				run(alt, afi)
 			}()
 		case <-ctx.Done():
@@ -847,7 +861,8 @@ func (p *Pool) pickOther(dc int, not *Worker) *Worker {
 	return best
 }
 
-func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), offset int64) ([]byte, error) {
+func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media.FileInfo, setInfo func(*media.FileInfo), u unit) ([]byte, error) {
+	offset := u.off
 	var lastErr error
 	floods, dead := 0, 0
 	attempt := 0
@@ -874,7 +889,7 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 			}
 		}
 		t0 := time.Now()
-		data, used, err := p.attempt(ctx, wk, fi, offset)
+		data, used, err := p.attempt(ctx, wk, fi, u)
 		if used != nil {
 			wk = used // errors and logs belong to the bot that actually answered
 		}
@@ -959,8 +974,8 @@ func (p *Pool) fetch(ctx context.Context, primary *Worker, getInfo func() *media
 // fetchOnce returns ONE complete chunk. Telegram may answer a getFile with fewer bytes
 // than asked; passing that on would silently truncate/corrupt the download, so we top up
 // until the chunk is full (same guard as the Python version). Only at EOF is it short.
-func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64) ([]byte, error) {
-	expected := ChunkSize
+func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, u unit) ([]byte, error) {
+	offset, expected := u.off, u.size
 	if fi.Size > 0 {
 		if rem := fi.Size - offset; rem < int64(expected) {
 			expected = int(rem)
@@ -974,6 +989,9 @@ func (w *Worker) fetchOnce(ctx context.Context, fi *media.FileInfo, offset int64
 		pos := offset + int64(len(buf))
 		// keep every request inside one 1 MiB-aligned block (Telegram requirement)
 		limit := ChunkSize - int(pos%ChunkSize)
+		if buf == nil {
+			limit = u.size
+		}
 		part, err := w.getPart(ctx, fi, pos, limit)
 		if err != nil {
 			return nil, err
@@ -1001,7 +1019,7 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 	if err := w.waitGate(ctx); err != nil {
 		return nil, err
 	}
-	api, sem := w.API, w.sem
+	api, sem, raw := w.API, w.sem, w.raw
 	var pool *dcConn
 	if fi.DCID != 0 && fi.DCID != w.HomeDC {
 		timeout := fetchTimeout
@@ -1014,10 +1032,19 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 		if err != nil {
 			return nil, err
 		}
-		api, sem, pool = e.api, e.sem, e
+		api, sem, raw, pool = e.api, e.sem, e.raw, e
 	}
 	select { // one getFile per pool connection; wait here, not inside gotd
 	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	// Giving up on a call (seek, cancel) frees its sem slot at once, so the next request
+	// starts on a spare connection; raw stays held until the call really ends.
+	release := sync.OnceFunc(func() { <-sem })
+	defer release()
+	select {
+	case raw <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -1032,7 +1059,7 @@ func (w *Worker) getPart(ctx context.Context, fi *media.FileInfo, offset int64, 
 	out := make(chan reply, 1)
 	base := context.WithoutCancel(ctx)
 	go func() {
-		defer func() { <-sem }()
+		defer func() { <-raw }()
 		rctx, cancel := context.WithTimeout(base, rpcTimeout)
 		defer cancel()
 		res, err := api.UploadGetFile(rctx, &tg.UploadGetFileRequest{

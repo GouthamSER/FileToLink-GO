@@ -46,7 +46,7 @@ Same env vars as the Python bot (`SLEEP_THRESHOLD` dropped — gotd handles floo
 | `STREAM_CONCURRENCY` | 6 | chunks in flight per stream (doubled-ish with many bots) |
 | `STREAM_PREFETCH` | 4 | chunks buffered per stream |
 | `CLIENT_MAX_FETCHES` | 16 | simultaneous `getFile` per bot on its home DC |
-| `DC_CONNS` | 3 | TCP connections per bot to each foreign DC |
+| `DC_CONNS` | 4 | TCP connections per bot to each foreign DC |
 | `BUFFER_MB` | 96 | memory budget for chunks buffered over **all** streams (main RAM knob) |
 | `MEM_LIMIT_MB` | 400 | soft Go GC limit; keeps RSS under the host quota (Heroku Basic = 512). 0 = off |
 | `MAX_ACTIVE_STREAMS` / `MAX_STREAMS_PER_IP` | 24 / 16 | HTTP stream caps |
